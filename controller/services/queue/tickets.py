@@ -182,6 +182,8 @@ class Tickets:
             request_at_ms=request_at_ms or 0,
         )
         client = self.queue._redis_client()
+        created_at = time.time()
+        arrivals_key = self.queue._arrivals_key(compute_type_value)
         try:
             pipe = client.pipeline(transaction=True)
             pipe.hset(self.queue._ticket_key(ticket_id_value), mapping=ticket)
@@ -192,6 +194,10 @@ class Tickets:
             )
             pipe.sadd(self.queue._active_key(compute_type_value), ticket_id_value)
             pipe.sadd(self.queue._types_key(), compute_type_value)
+            # 동적 R(요청률 몫, 겹침 몫)용 도착 기록. 같은 티켓 ID 는 처음 시각으로 한 번만
+            # 남고, 최근 ARRIVAL_KEEP 건만 둔다.
+            pipe.zadd(arrivals_key, {ticket_id_value: created_at}, nx=True)
+            pipe.zremrangebyrank(arrivals_key, 0, -(self.queue.ARRIVAL_KEEP + 1))
             pipe.execute()
             return self.get_ticket(ticket_id_value) or {"ticket_id": ticket_id_value, **ticket}
         except RedisError as exc:

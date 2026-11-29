@@ -233,6 +233,16 @@ BUFFER_SCALE_DOWN_COOLDOWN_MIN_SAMPLES = _env_int_any(
     10,
 )
 
+# 사전 준비 파드 수(R)를 정하는 방식.
+#   dynamic: R 은 바닥이다. 최근 K(= ceil(1/BUFFER_RATE_EPSILON)) 건의 도착과 관측 파드
+#            준비 시간(p90)으로 요청률 몫(포아송)과 겹침 몫(실제로 센 수의 상위 분위)을
+#            구해 큰 쪽까지 올린다. 몰린 요청(대기 + 아직 파드를 못 받은 요청)도 따른다.
+#   fixed:   R 을 그대로 쓴다(비교군용 고정 R). 요청률, 겹침, 몰린 요청을 보지 않는다.
+BUFFER_RESERVE_MODE = _env_first(('BUFFER_RESERVE_MODE',), 'dynamic').strip().lower()
+# 사전 준비 파드가 바닥날 확률의 상한. 수용 모델(N)의 대기 확률과 같은 값을 쓴다.
+# 동적 R 이 보는 최근 도착 수 K 도 이 값에서 나온다(0.05 면 20 건).
+BUFFER_RATE_EPSILON = _env_float_any(('BUFFER_RATE_EPSILON',), 0.05)
+
 # ---- warm_buffer_direct (Deployment 없이 컨트롤러가 직접 관리하는 버퍼)
 #
 # R(미리 띄워 둘 최소 개수)과 N(노드 위 compute 파드 상한). Deployment 가 없으므로

@@ -122,8 +122,13 @@ class FakeRedis:
         self.zsets = {}
         self.transactions = []
 
-    def zrange(self, _key, _start, _end):
-        return sorted(self.queue, key=lambda ticket_id: self.queue[ticket_id])
+    def zrange(self, key, start, end, withscores=False):
+        if not withscores:
+            return sorted(self.queue, key=lambda ticket_id: self.queue[ticket_id])
+        zset = self.zsets.get(key, {})
+        rows = sorted(zset.items(), key=lambda item: item[1])
+        stop = len(rows) if end == -1 else end + 1
+        return rows[start:stop] if start >= 0 else rows[max(0, len(rows) + start):stop]
 
     def zrank(self, _key, _member):
         self.zrank_calls += 1
@@ -131,6 +136,11 @@ class FakeRedis:
 
     def smembers(self, _key):
         return set(self.active)
+
+    def zcount(self, key, low, high):
+        zset = self.zsets.get(key, {})
+        top = float("inf") if high == "+inf" else float(high)
+        return sum(1 for score in zset.values() if float(low) <= score <= top)
 
     def pipeline(self, transaction=False):
         self.transactions.append(transaction)
@@ -178,6 +188,68 @@ class DirectQueueTests(unittest.TestCase):
         self.assertEqual(client.round_trips, 1)
         # 대기 티켓의 큐 위치를 읽지 않는다(포화에서 대기 수만큼 왕복이 늘던 것).
         self.assertEqual(client.zrank_calls, 0)
+
+
+class ArrivalRecordTests(unittest.TestCase):
+    """동적 R 의 입력: 티켓을 만들 때 도착 시각을 남기고, 최근 것만 둔다."""
+
+    class RecordingPipeline:
+        def __init__(self, client):
+            self.client = client
+            self.ops = []
+
+        def __getattr__(self, name):
+            def record(*args, **kwargs):
+                self.ops.append((name, args, kwargs))
+            return record
+
+        def execute(self):
+            for name, args, kwargs in self.ops:
+                if name == "zadd":
+                    zset = self.client.zsets.setdefault(args[0], {})
+                    for member, score in args[1].items():
+                        if kwargs.get("nx") and member in zset:
+                            continue
+                        zset[member] = score
+                elif name == "zremrangebyrank":
+                    zset = self.client.zsets.setdefault(args[0], {})
+                    ordered = sorted(zset, key=lambda m: zset[m])
+                    start, stop = int(args[1]), int(args[2])
+                    stop = len(ordered) + stop if stop < 0 else stop
+                    if stop < start:
+                        continue  # Redis 와 같이 범위가 비면 지우지 않는다
+                    for member in ordered[start:stop + 1]:
+                        del zset[member]
+            return []
+
+    def make(self):
+        queue, client = make_queue()
+        client.pipeline = lambda transaction=False: self.RecordingPipeline(client)
+        client.hgetall = lambda key: {}
+        return queue, client
+
+    def test_ticket_creation_records_first_arrival_once_per_ticket(self):
+        queue, client = self.make()
+        with patch.object(time, "time", return_value=1000.0):
+            queue.tickets.create_ticket("u1", "cmd", "pod-u1", "10.0.0.1", ticket_id="t1")
+        with patch.object(time, "time", return_value=1001.0):
+            queue.tickets.create_ticket("u2", "cmd", "pod-u2", "10.0.0.2", ticket_id="t2")
+        # 같은 티켓을 다시 만들어도 처음 시각으로 한 번만 남는다.
+        with patch.object(time, "time", return_value=1005.0):
+            queue.tickets.create_ticket("u1", "cmd", "pod-u1", "10.0.0.1", ticket_id="t1")
+        key = queue._arrivals_key(queue.normalize_compute_type(None))
+        self.assertEqual(sorted(client.zsets[key]), ["t1", "t2"])
+        self.assertEqual(queue.recent_arrivals(None), [1000.0, 1001.0])
+
+    def test_only_the_newest_arrivals_are_kept(self):
+        queue, client = self.make()
+        with patch.object(queue_module.ComputeQueues, "ARRIVAL_KEEP", 3):
+            for index in range(5):
+                with patch.object(time, "time", return_value=1000.0 + index):
+                    queue.tickets.create_ticket("u", "cmd", "pod-u", "10.0.0.1", ticket_id=f"t{index}")
+            key = queue._arrivals_key(queue.normalize_compute_type(None))
+            self.assertEqual(sorted(client.zsets[key]), ["t2", "t3", "t4"])
+            self.assertEqual(queue.recent_arrivals(None), [1002.0, 1003.0, 1004.0])
 
 
 class PendingCreateRefreshTests(unittest.TestCase):
@@ -263,7 +335,121 @@ class BufferPolicyTests(unittest.TestCase):
         with patch.object(time, "monotonic", return_value=510.0):
             self.assertAlmostEqual(policy.cooldown_blocks_scale_down("general", 2, 30.0), 20.0, delta=0.01)
 
-    def test_dips_and_create_times_set_the_cooldown(self):
+    def test_poisson_reserve_is_the_smallest_count_with_stockout_at_most_epsilon(self):
+        # P(X >= r) <= 0.05 인 가장 작은 r. 손으로 확인한 값.
+        self.assertEqual(BufferPolicy.poisson_reserve(0.0, 0.05), 0)
+        self.assertEqual(BufferPolicy.poisson_reserve(0.25, 0.05), 2)   # P(X>=2)=0.026
+        self.assertEqual(BufferPolicy.poisson_reserve(0.47, 0.05), 3)   # P(X>=2)=0.081, P(X>=3)=0.012
+        self.assertEqual(BufferPolicy.poisson_reserve(1.0, 0.05), 4)    # P(X>=3)=0.080, P(X>=4)=0.019
+        self.assertEqual(BufferPolicy.poisson_reserve(3.0, 0.05), 7)    # P(X>=6)=0.084, P(X>=7)=0.034
+        # 큰 평균에서도 넘치지 않고 평균보다 크다.
+        large = BufferPolicy.poisson_reserve(200.0, 0.05)
+        self.assertGreater(large, 200)
+        self.assertLess(large, 240)
+
+    def test_the_largest_share_sets_the_target(self):
+        self.assertEqual(BufferPolicy.desired_detail(2, 40, 10, 0, rate=4), {"desired": 4, "bound_by": "rate"})
+        self.assertEqual(BufferPolicy.desired_detail(2, 40, 10, 0, rate=1), {"desired": 2, "bound_by": "reserve"})
+        self.assertEqual(
+            BufferPolicy.desired_detail(2, 40, 10, 0, rate=3, overlap=5), {"desired": 5, "bound_by": "overlap"}
+        )
+        self.assertEqual(
+            BufferPolicy.desired_detail(2, 40, 10, 6, rate=4, overlap=5), {"desired": 6, "bound_by": "demand"}
+        )
+        self.assertEqual(
+            BufferPolicy.desired_detail(2, 40, 38, 0, rate=4, overlap=5), {"desired": 2, "bound_by": "room"}
+        )
+        # 두 몫을 못 구하면(None) R 과 수요만 쓴다.
+        self.assertEqual(
+            BufferPolicy.desired_detail(2, 40, 10, 0, rate=None, overlap=None), {"desired": 2, "bound_by": "reserve"}
+        )
+
+    def test_fixed_mode_uses_reserve_only(self):
+        self.assertEqual(
+            BufferPolicy.desired_detail(2, 40, 10, 7, rate=5, overlap=9, fixed=True),
+            {"desired": 2, "bound_by": "reserve"},
+        )
+        self.assertEqual(
+            BufferPolicy.desired_detail(40, 40, 10, 0, rate=5, overlap=9, fixed=True),
+            {"desired": 30, "bound_by": "room"},
+        )
+
+    def test_sample_size_comes_from_epsilon(self):
+        self.assertEqual(BufferPolicy.sample_size(0.05), 20)
+        self.assertEqual(BufferPolicy.sample_size(0.1), 10)
+        self.assertEqual(BufferPolicy.sample_size(0.2), 5)
+        self.assertEqual(BufferPolicy.sample_size(0.03), 34)
+        with self.assertRaises(ValueError):
+            BufferPolicy.sample_size(0.0)
+
+    def test_overlap_counts_requests_in_the_previous_ready_time(self):
+        # (t - lead, t] 안의 도착 수(자기 포함).
+        self.assertEqual(BufferPolicy.overlap_counts([0, 1, 2, 3], 5.0, 4), [1, 2, 3, 4])
+        self.assertEqual(BufferPolicy.overlap_counts([0, 12, 24], 5.0, 3), [1, 1, 1])
+        # 정확히 lead 초 전은 넣지 않는다.
+        self.assertEqual(BufferPolicy.overlap_counts([0, 5], 5.0, 2), [1, 1])
+        # 마지막 last 건만 돌려주되, 그 앞의 도착도 직전 창 안이면 센다.
+        self.assertEqual(BufferPolicy.overlap_counts([0, 1, 2, 3], 5.0, 2), [3, 4])
+        # 순서가 섞여 들어와도 시각순으로 센다. 준비 시간 0 이어도 자기 자신은 센다.
+        self.assertEqual(BufferPolicy.overlap_counts([3, 0, 2, 1], 5.0, 4), [1, 2, 3, 4])
+        self.assertEqual(BufferPolicy.overlap_counts([0, 1, 2], 0.0, 3), [1, 1, 1])
+
+    def test_upper_quantile_is_the_second_largest_of_twenty(self):
+        counts = [1] * 15 + [2, 3, 4, 5, 6]
+        self.assertEqual(BufferPolicy.upper_quantile(counts, 0.05), 5)
+        # 20 건보다 적으면 (1 - epsilon) 분위가 가장 큰 값이 된다.
+        self.assertEqual(BufferPolicy.upper_quantile([1, 3, 2], 0.05), 3)
+        self.assertEqual(BufferPolicy.upper_quantile([], 0.05), 0)
+
+    def _with_ready_times(self, seconds):
+        policy = self.make()
+        created = datetime(2026, 11, 30, tzinfo=timezone.utc)
+        for index, value in enumerate(seconds):
+            policy.note_create_time("general", f"uid-{index}", created, created + timedelta(seconds=value))
+        return policy
+
+    def test_observed_reserve_needs_ready_times(self):
+        policy = self.make()
+        self.assertIsNone(policy.ready_time_quantile("general"))
+        self.assertIsNone(policy.observed_reserve("general", [0.0, 1.0], 2.0, 0.05))
+
+    def test_observed_reserve_even_and_bunched_arrivals(self):
+        # 준비 시간 p90 = 5초(표본 4, 5, 5).
+        policy = self._with_ready_times((4.0, 5.0, 5.0))
+        self.assertEqual(policy.ready_time_quantile("general"), 5.0)
+
+        # 가) 20건이 12초 간격, 지금 240초: 5초에 평균 0.4건 -> 요청률 몫 3. 겹침은 모두 1.
+        even = [12.0 * i for i in range(20)]
+        info = policy.observed_reserve("general", even, 240.0, 0.05)
+        self.assertEqual(info["arrivals_n"], 20)
+        self.assertEqual(info["rate_r"], 3)
+        self.assertEqual(info["overlap_r"], 1)
+
+        # 나) 같은 20건, 240초인데 6건이 4초 안에 몰림: 요청률 몫은 같고 겹침 몫은 5.
+        singles = [0, 18, 35, 52, 70, 88, 104, 121, 138, 170, 187, 204, 221, 236]
+        together = [150, 150.8, 151.5, 152.3, 153.1, 154.0]
+        info = policy.observed_reserve("general", singles + together, 240.0, 0.05)
+        self.assertEqual(info["rate_r"], 3)
+        self.assertEqual(info["overlap_r"], 5)
+
+        # 요청이 끊기면 지금 시각까지의 간격이 길어져 요청률 몫이 내려간다. 겹침 몫은 그대로다.
+        info = policy.observed_reserve("general", singles + together, 600.0, 0.05)
+        self.assertEqual(info["rate_r"], 2)
+        self.assertEqual(info["overlap_r"], 5)
+
+    def test_rate_share_waits_for_k_arrivals_but_overlap_counts_what_came(self):
+        policy = self._with_ready_times((4.0, 5.0, 5.0))
+        info = policy.observed_reserve("general", [100.0, 100.5, 101.0], 101.5, 0.05)
+        self.assertIsNone(info["rate_r"])
+        self.assertEqual(info["overlap_r"], 3)
+        self.assertEqual(info["arrivals_n"], 3)
+        # 오래된 도착은 최근 K 건 밖이면 요청률에 들지 않는다.
+        old_and_recent = [0.0] * 5 + [1000.0 + 30.0 * i for i in range(20)]
+        info = policy.observed_reserve("general", old_and_recent, 1600.0, 0.05)
+        self.assertEqual(info["arrivals_n"], 20)
+        self.assertAlmostEqual(info["rate_per_s"], 19.0 / 600.0)
+
+    def test_ready_time_p90_sets_the_cooldown(self):
         policy = self.make()
         self.assertEqual(policy.cooldown_seconds("general"), 0.0)
         created = datetime(2026, 10, 11, tzinfo=timezone.utc)
@@ -272,6 +458,7 @@ class BufferPolicyTests(unittest.TestCase):
         # 같은 파드의 Ready 이벤트는 한 번만 센다.
         policy.note_create_time("general", "uid-0", created, created + timedelta(seconds=99))
         self.assertEqual(policy.create_time_seconds("general"), 20.0)
+        self.assertEqual(policy.ready_time_quantile("general"), 20.0)
         self.assertEqual(policy.cooldown_seconds("general"), 20.0)
 
 

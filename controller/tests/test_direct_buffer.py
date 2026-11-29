@@ -943,10 +943,11 @@ class DirectReconcilerTests(unittest.TestCase):
         reconciler.reconcile_type(CT)
         self.assertEqual(world.created["idle"], 0)
 
-    def test_burst_is_held_as_buffer_after_it_is_served(self):
-        """몰린 요청이 자기 파드를 띄우는 동안은 그 파드가 버퍼다(Deployment 버퍼와 같다).
+    def test_burst_refills_buffer_while_requests_boot_their_own_pods(self):
+        """몰린 요청이 자기 파드를 띄우는 동안 그 파드는 버퍼가 아니다(그 요청 몫이다).
 
-        받아 간 뒤에는 쿨다운 창이 목표를 붙잡아 그만큼 idle 을 채운다.
+        그래서 수요만큼 놀고 있는 파드를 바로 채운다. 받아 간 뒤에는 쿨다운 창이 목표를
+        붙잡고 있어 더 만들지도, 바로 지우지도 않는다.
         """
         world = World(capacity=10, reserve=2)
         provider, queues, tickets, allocator, reconciler = make(world)
@@ -963,7 +964,9 @@ class DirectReconcilerTests(unittest.TestCase):
         outcome = reconciler.reconcile_type(CT)
         self.assertEqual(outcome["record"]["in_flight"], 5)
         self.assertEqual(outcome["record"]["desired"], 5)
-        self.assertEqual(world.created["idle"], 0)
+        self.assertEqual(outcome["record"]["bound_by"], "demand")
+        # 빈자리 = 10 - 파드 3 - claim 2 = 5. 그 안에서 수요만큼 만든다.
+        self.assertEqual(world.created["idle"], 5)
 
         # 다섯 다 Ready 파드를 받아 갔다.
         with world.mu:
@@ -976,6 +979,164 @@ class DirectReconcilerTests(unittest.TestCase):
         self.assertEqual(outcome["record"]["desired"], 2)
         self.assertEqual(outcome["record"]["target"], 5)
         self.assertEqual(world.created["idle"], 5)
+        self.assertEqual(outcome["record"]["deleted"], 0)
+
+    def test_no_idle_is_built_when_n_is_full_even_if_both_shares_are_high(self):
+        """N 이 차면(부팅 중인 요청 파드와 claim 포함) 두 몫이 커도 놀고 있는 파드를 만들지 않는다."""
+        world = World(capacity=5, reserve=2)
+        provider, queues, tickets, allocator, reconciler = make(world)
+        reconciler.policy.ready_time_quantile = lambda compute_type, quantile=0.9: 5.0
+        now = time.time()
+        queues.recent_arrivals = lambda compute_type: [now - 2.0 + 0.1 * i for i in range(20)]
+        ids = world.enqueue(5)
+        with world.mu:
+            world.queue.clear()
+            for ticket_id in ids:
+                world.tickets[ticket_id].update(status="allocating", claim_token="c")
+        for ticket_id in ids[:3]:
+            world.add_pod(f"req-{ticket_id}", "assigned", {}, ready=False)
+            world.tickets[ticket_id]["compute_pod"] = f"req-{ticket_id}"
+        outcome = reconciler.reconcile_type(CT)
+        self.assertGreaterEqual(outcome["record"]["overlap_r"], 19)
+        self.assertEqual(world.created["idle"], 0)
+
+        # 모두 Ready 로 받아 갔다: 남은 자리 0 이라 목표도 0 이다.
+        with world.mu:
+            for ticket_id in ids[3:]:
+                world.add_pod(f"req-{ticket_id}", "assigned", {}, ready=True)
+            for ticket_id in ids:
+                world.pods[f"req-{ticket_id}"]["ready"] = True
+                world.tickets[ticket_id].update(status="assigned", compute_pod=f"req-{ticket_id}")
+        outcome = reconciler.reconcile_type(CT)
+        self.assertEqual(outcome["record"]["target"], 0)
+        self.assertEqual(outcome["record"]["bound_by"], "room")
+        self.assertEqual(world.created["idle"], 0)
+
+    def test_no_prebuild_while_queued_even_if_shares_are_high(self):
+        world = World(capacity=10, reserve=2)
+        provider, queues, tickets, allocator, reconciler = make(world)
+        reconciler.policy.ready_time_quantile = lambda compute_type, quantile=0.9: 5.0
+        now = time.time()
+        queues.recent_arrivals = lambda compute_type: [now - 2.0 + 0.1 * i for i in range(20)]
+        world.enqueue(3)
+        outcome = reconciler.reconcile_type(CT)
+        self.assertGreater(outcome["record"]["target"], 2)
+        self.assertEqual(world.created["idle"], 0)
+
+    def test_target_is_cut_to_room_when_n_is_nearly_full(self):
+        world = World(capacity=5, reserve=2)
+        for i in range(3):
+            world.add_pod(f"busy-{i}", "assigned", {}, ready=True)
+        provider, queues, tickets, allocator, reconciler = make(world)
+        reconciler.policy.ready_time_quantile = lambda compute_type, quantile=0.9: 5.0
+        now = time.time()
+        queues.recent_arrivals = lambda compute_type: [now - 2.0 + 0.1 * i for i in range(20)]
+        outcome = reconciler.reconcile_type(CT)
+        self.assertEqual(outcome["record"]["target"], 2)
+        self.assertEqual(outcome["record"]["bound_by"], "room")
+        self.assertEqual(world.created["idle"], 2)
+
+    def test_rate_share_prebuilds_more_when_requests_are_frequent(self):
+        """요청이 잦으면 준비 시간 동안 올 요청 수에 맞춰 R 위로 미리 만들고, 끊기면 내려온다."""
+        world = World(capacity=10, reserve=2)
+        provider, queues, tickets, allocator, reconciler = make(world)
+        reconciler.policy.ready_time_quantile = lambda compute_type, quantile=0.9: 4.0
+        reconciler.policy.cooldown_seconds = lambda compute_type: 0.0
+        now = time.time()
+        # 최근 20건이 3초 간격(지난 60초): 요청률 19/60 x 준비 4초 = 평균 1.27건 -> 4.
+        # 겹침은 직전 4초 안에 앞 요청 하나뿐이라 2.
+        queues.recent_arrivals = lambda compute_type: [now - 60.0 + 3.0 * i for i in range(20)]
+        outcome = reconciler.reconcile_type(CT)
+        self.assertEqual(outcome["record"]["rate_r"], 4)
+        self.assertEqual(outcome["record"]["overlap_r"], 2)
+        self.assertEqual(outcome["record"]["arrivals_n"], 20)
+        self.assertEqual(outcome["record"]["bound_by"], "rate")
+        self.assertEqual(outcome["record"]["target"], 4)
+        self.assertEqual(world.created["idle"], 4)
+        reconciler.reconcile_type(CT)
+
+        # 같은 20건이 한 시간 전 일이면(요청이 끊김) 요청률 몫이 내려가 바닥(R)으로 온다.
+        time.sleep(0.05)
+        queues.recent_arrivals = lambda compute_type: [now - 3600.0 + 3.0 * i for i in range(20)]
+        outcome = reconciler.reconcile_type(CT)
+        self.assertEqual(outcome["record"]["rate_r"], 1)
+        self.assertEqual(outcome["record"]["bound_by"], "reserve")
+        self.assertEqual(outcome["record"]["target"], 2)
+        self.assertEqual(outcome["record"]["deleted"], 2)
+
+    def test_overlap_share_follows_requests_that_came_together(self):
+        """평균 속도는 느려도 최근에 몰려 온 요청이 있으면 그 크기(상위 5%)만큼 둔다."""
+        world = World(capacity=10, reserve=2)
+        provider, queues, tickets, allocator, reconciler = make(world)
+        reconciler.policy.ready_time_quantile = lambda compute_type, quantile=0.9: 4.0
+        reconciler.policy.cooldown_seconds = lambda compute_type: 0.0
+        now = time.time()
+        spread = [now - 600.0 + 40.0 * i for i in range(14)]
+        together = [now - 10.0 + 0.5 * i for i in range(6)]
+        queues.recent_arrivals = lambda compute_type: spread + together
+        outcome = reconciler.reconcile_type(CT)
+        # 겹침 수: 하나씩 온 14건은 1, 몰린 6건은 1~6. 20개 중 두 번째로 큰 값 5.
+        self.assertEqual(outcome["record"]["overlap_r"], 5)
+        self.assertEqual(outcome["record"]["rate_r"], 2)
+        self.assertEqual(outcome["record"]["bound_by"], "overlap")
+        self.assertEqual(world.created["idle"], 5)
+
+    def test_shares_are_skipped_until_ready_times_are_known(self):
+        world = World(capacity=10, reserve=2)
+        provider, queues, tickets, allocator, reconciler = make(world)
+        now = time.time()
+        queues.recent_arrivals = lambda compute_type: [now - 1.0 + 0.05 * i for i in range(20)]
+        outcome = reconciler.reconcile_type(CT)
+        self.assertIsNone(outcome["record"]["rate_r"])
+        self.assertIsNone(outcome["record"]["overlap_r"])
+        self.assertEqual(outcome["record"]["target"], 2)
+
+    def test_unreadable_arrivals_fall_back_to_reserve_and_demand(self):
+        world = World(capacity=10, reserve=2)
+        provider, queues, tickets, allocator, reconciler = make(world)
+        reconciler.policy.ready_time_quantile = lambda compute_type, quantile=0.9: 4.0
+
+        def broken(compute_type):
+            raise FakeQueueUnavailable("redis down")
+
+        queues.recent_arrivals = broken
+        outcome = reconciler.reconcile_type(CT)
+        self.assertIsNone(outcome["record"]["rate_r"])
+        self.assertIsNone(outcome["record"]["overlap_r"])
+        self.assertEqual(outcome["record"]["target"], 2)
+
+    def test_fixed_mode_holds_reserve_through_a_burst(self):
+        """비교군용 고정 R: 요청률, 겹침, 몰린 요청을 보지 않고 R 만 유지한다."""
+        world = World(capacity=10, reserve=2)
+        provider, queues, tickets, allocator, reconciler = make(world)
+        reconciler.reserve_mode = "fixed"
+        reconciler.policy.cooldown_seconds = lambda compute_type: 30.0
+        reconciler.policy.ready_time_quantile = lambda compute_type, quantile=0.9: 4.0
+        now = time.time()
+        queues.recent_arrivals = lambda compute_type: [now - 1.0 + 0.05 * i for i in range(20)]
+        ids = world.enqueue(5)
+        with world.mu:
+            world.queue.clear()
+            for ticket_id in ids:
+                world.tickets[ticket_id].update(status="allocating", claim_token="c")
+        for ticket_id in ids:
+            world.add_pod(f"req-{ticket_id}", "assigned", {}, ready=False)
+            world.tickets[ticket_id]["compute_pod"] = f"req-{ticket_id}"
+        outcome = reconciler.reconcile_type(CT)
+        self.assertEqual(outcome["record"]["mode"], "fixed")
+        self.assertIsNone(outcome["record"]["rate_r"])
+        self.assertIsNone(outcome["record"]["overlap_r"])
+        self.assertEqual(outcome["record"]["desired"], 2)
+        # 요청 파드는 버퍼가 아니므로 몰림 중에도 R 만큼은 놀고 있는 파드를 둔다.
+        self.assertEqual(world.created["idle"], 2)
+        with world.mu:
+            for ticket_id in ids:
+                world.pods[f"req-{ticket_id}"]["ready"] = True
+                world.tickets[ticket_id].update(status="assigned")
+        outcome = reconciler.reconcile_type(CT)
+        # 몰림 크기(5)를 붙잡지 않고 R(2)만 둔다.
+        self.assertEqual(outcome["record"]["target"], 2)
+        self.assertEqual(world.created["idle"], 2)
 
     def test_rejected_create_is_forgotten_but_unanswered_is_kept(self):
         world = World(capacity=10, reserve=1)
@@ -1253,8 +1414,10 @@ class DirectDeployContractTests(unittest.TestCase):
             for item in controller["spec"]["template"]["spec"]["containers"][0]["env"]
         }
         self.assertEqual(env["COMPUTE_ALLOCATION_MODE"], "warm_buffer_direct")
-        # 동적 R 하나만 있다. 끄고 켜는 스위치를 다시 들이지 않는다.
+        # 배포 기본은 동적 R 이다. 고정 R(BUFFER_RESERVE_MODE=fixed)은 실험 비교군에서만
+        # 컨트롤러 env 로 켠다(11/29 리뷰 반영). 옛 on/off 스위치는 다시 들이지 않는다.
         self.assertNotIn("BUFFER_DYNAMIC_RESERVE_ENABLED", env)
+        self.assertNotIn("BUFFER_RESERVE_MODE", env)
         self.assertIn("BUFFER_RESERVE", env)
         self.assertIn("BUFFER_CAPACITY", env)
 
@@ -1330,8 +1493,8 @@ class DirectFaultTests(unittest.TestCase):
         provider, queues, tickets, allocator, reconciler = make(world)
         original_plan = reconciler._plan
 
-        def plan_then_lose_lock(ct):
-            plan = original_plan(ct)
+        def plan_then_lose_lock(ct, rate_info=None):
+            plan = original_plan(ct, rate_info)
             world.lock_token = "someone-else"  # 계획 중에 락이 만료돼 남이 잡았다
             return plan
 

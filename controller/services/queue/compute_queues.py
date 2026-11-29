@@ -302,6 +302,29 @@ class ComputeQueues:
             pipe.ltrim(key, -int(max(1, cap)), -1)
             pipe.execute()
 
+    def _arrivals_key(self, compute_type: str) -> str:
+        return f"{self.prefix}:arrivals:{compute_type}"
+
+    # 남겨 두는 최근 도착 수. 동적 R 은 최근 K(epsilon 0.05 면 20) 건을 보고, 겹침을 셀
+    # 때 그 앞의 준비 시간 안 도착까지 읽는다. 준비 시간 몇 초 안에 이보다 많이 몰리면
+    # 앞쪽 몇 건의 겹침이 덜 세어지지만, 그때는 N 이 훨씬 먼저 목표를 묶는다.
+    ARRIVAL_KEEP = 200
+
+    def recent_arrivals(self, compute_type: str) -> List[float]:
+        """남겨 둔 최근 도착 시각(티켓을 만든 벽시계, 초)을 오래된 것부터. 동적 R 의 입력이다.
+
+        티켓 ID 를 원소로 쓰므로 같은 티켓은 한 번만 남는다. 두 컨트롤러가 같은 저장소를
+        보므로 어느 쪽에 들어온 요청이든 들어 있다.
+        """
+        client = self._redis_client()
+        rows = client.zrange(
+            self._arrivals_key(self.normalize_compute_type(compute_type)),
+            -self.ARRIVAL_KEEP,
+            -1,
+            withscores=True,
+        ) or []
+        return sorted(float(score) for _, score in rows)
+
     def churn_samples(self, compute_type: str, kind: str) -> List[float]:
         """record_churn_sample 로 쌓인 표본. 읽을 수 없으면 빈 목록."""
         client = self._redis_client()

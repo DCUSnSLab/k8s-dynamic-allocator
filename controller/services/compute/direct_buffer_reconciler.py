@@ -2,9 +2,16 @@
 
 목표는 BufferPolicy(동적 R, 축소 쿨다운)가 정한다.
 
-  desired = min(max(R, 수요), N - 받아 간 요청)   수요 = 대기 + 아직 Ready 파드를 못 받은 요청
+  desired = min(max(R, 요청률 몫, 겹침 몫, 수요), N - 받아 간 요청)
+            수요 = 대기 + 아직 Ready 파드를 못 받은 요청
+  요청률 몫, 겹침 몫 = 최근 K(= ceil(1/epsilon)) 건의 도착과 관측 준비 시간(p90)으로 구한다
+            (BufferPolicy.observed_reserve)
   목표    = 쿨다운 창 안의 desired 최댓값, 단 지금 남은 자리 이하
-  쿨다운  = 관측값(파드 생성 → Ready p90, 목표가 가라앉아 있던 시간 p90)의 큰 쪽
+  고정 모드(비교군)는 desired = min(R, N - 받아 간 요청)
+  쿨다운  = 관측 준비 시간(파드 생성 → Ready p90)
+
+버퍼로 세는 것은 놀고 있는 파드(Ready 이거나 만드는 중)뿐이다. 아직 파드를 못 받은 요청을
+위해 만드는 파드는 그 요청 몫이라 다음 요청을 받을 수 없으므로 버퍼로 세지 않는다.
 
 N 계산과 생성 결정, idle 삭제 결정은 할당(drain)과 같은 할당 락 아래에서 한다.
 실제 생성·삭제 호출은 락 밖에서 한다:
@@ -46,6 +53,14 @@ class DirectBufferReconciler:
         self.pending_ttl_seconds = max(1.0, float(settings.WARM_BUFFER_PENDING_CREATE_SECONDS))
         self.lock_ttl_seconds = max(1.0, float(getattr(queues, "lock_ttl_seconds", 60) or 60))
         self.ready_timeout_seconds = max(1.0, float(settings.COLD_START_POD_READY_TIMEOUT_SECONDS))
+        # R 을 정하는 방식(dynamic 또는 비교군용 fixed). 모르는 값이면 dynamic 으로 두고 남긴다.
+        mode = str(getattr(settings, "BUFFER_RESERVE_MODE", "dynamic") or "dynamic").strip().lower()
+        if mode not in ("dynamic", "fixed"):
+            logger.error("[Failed] operation=buffer_reserve_mode value=%r fallback=dynamic", mode)
+            mode = "dynamic"
+        self.reserve_mode = mode
+        epsilon = float(getattr(settings, "BUFFER_RATE_EPSILON", 0.05) or 0.05)
+        self.rate_epsilon = epsilon if 0.0 < epsilon < 1.0 else 0.05
         # 같은 순간 몰려오는 파드 이벤트를 한 바퀴로 합친다.
         self.debounce_seconds = 0.05
         # 할당 락을 못 잡았을 때 다시 볼 때까지.
@@ -246,6 +261,9 @@ class DirectBufferReconciler:
 
     def reconcile_type(self, compute_type: str, generation: Optional[int] = None) -> Dict:
         ct = self.queues.normalize_compute_type(compute_type)
+        # 두 몫은 할당과 같은 시점의 값일 필요가 없어 락 밖에서 읽는다(락을 쥐는 시간을
+        # 늘리지 않는다).
+        rate_info = None if self.reserve_mode == "fixed" else self._observed_reserve(ct)
         lock_token = self.queues.acquire_allocator_lock(ct)
         if not lock_token:
             return {"status": "lock_missed", "retry": True}
@@ -255,7 +273,7 @@ class DirectBufferReconciler:
         record: Dict = {}
         started = time.monotonic()
         try:
-            plan = self._plan(ct)
+            plan = self._plan(ct, rate_info)
             record = plan["record"]
             to_delete = plan["delete"]
             if plan["create"]:
@@ -285,7 +303,8 @@ class DirectBufferReconciler:
             logger.info(
                 "[DirectBufferTarget] compute_type=%s queued=%s in_flight=%s demand=%s desired=%s "
                 "target=%s bound_by=%s idle=%s idle_ready=%s pending_idle=%s assigned=%s "
-                "pending_tickets=%s active=%s R=%s N=%s cooldown_s=%.1f hold_s=%s created=%s deleted=%s",
+                "pending_tickets=%s active=%s R=%s N=%s mode=%s rate_r=%s overlap_r=%s arrivals_n=%s "
+                "lead_s=%s cooldown_s=%.1f hold_s=%s created=%s deleted=%s",
                 ct,
                 record.get("queued"),
                 record.get("in_flight"),
@@ -301,6 +320,11 @@ class DirectBufferReconciler:
                 record.get("active"),
                 record.get("R"),
                 record.get("N"),
+                record.get("mode"),
+                record.get("rate_r"),
+                record.get("overlap_r"),
+                record.get("arrivals_n"),
+                record.get("lead_s"),
                 float(record.get("cooldown_s") or 0.0),
                 record.get("hold_s"),
                 created,
@@ -308,17 +332,18 @@ class DirectBufferReconciler:
             )
         return {"status": "ok", "record": record, "retry": False}
 
-    def _plan(self, ct: str) -> Dict:
+    def _plan(self, ct: str, rate_info: Optional[Dict] = None) -> Dict:
         """할당 락 아래에서 한다. 만들 이름과 지울 파드를 정한다(호출은 하지 않는다).
 
-        Deployment 버퍼와 같은 셈이 되도록 "가는 중인 버퍼" 를 버퍼로 센다. 거기서는
-        대기 티켓이 Ready 가 될 버퍼 파드를 기다렸으므로, 그 티켓 몫으로 부팅 중인
-        파드가 곧 버퍼였고 assigned 에도 들지 않았다. 여기서는 티켓이 자리를 잡자마자
-        자기 파드를 띄운다(allocating). 그 파드(부팅 중인 assigned)와 아직 파드가 안
-        보이는 claim 을 버퍼로 세지 않으면, 몰린 요청이 각자 파드를 띄우는 동안 같은
-        수의 idle 을 또 만든다 - 같은 정책인데 파드를 두 배 만들고, 몰림 한가운데서
-        부팅을 다툰다. 그렇게 세면 버퍼 증원은 Deployment 버퍼와 같은 때(몰린 요청이
-        파드를 받아 간 뒤, 쿨다운 창이 목표를 붙잡고 있는 동안)에 일어난다.
+        버퍼로 세는 것은 놀고 있는 파드(idle, 생성 중인 idle)뿐이다. 아직 Ready 파드를 못
+        받은 요청(in_flight: 그 요청 몫으로 부팅 중인 파드, 파드가 아직 안 보이는 claim,
+        생성 요청 중인 요청 파드)은 수요로만 센다. 그 파드는 이미 기다리는 요청 몫이라
+        다음 요청을 받을 수 없다. 버퍼로 세면 몰림 직후 그 파드들이 Ready 가 되어 요청에
+        넘어갈 때까지(준비 시간 한 번) 다시 채우기를 시작하지 않아, 이어서 오는 요청이
+        사전 준비 파드를 못 만난다.
+
+        대기 티켓이 있으면 미리 만들지 않고, 목표는 남은 자리(N - 받아 간 요청) 이하이며,
+        만드는 수는 빈자리 이하다. 그래서 N 이 차면 놀고 있는 파드는 없다.
         """
         snapshot = self.provider.snapshot(ct)
         capacity = self.provider.read_capacity(ct)
@@ -358,7 +383,18 @@ class DirectBufferReconciler:
         demand = queued + in_flight
         # N 이 없으면 하나도 만들지 않는다(설정 누락으로 상한 없는 run 이 되지 않게).
         cap_value = int(capacity) if capacity is not None else 0
-        detail = self.policy.desired_detail(reserve, cap_value, settled, demand)
+        fixed = self.reserve_mode == "fixed"
+        if fixed:
+            rate_info = None
+        detail = self.policy.desired_detail(
+            reserve,
+            cap_value,
+            settled,
+            demand,
+            rate=None if rate_info is None else rate_info.get("rate_r"),
+            overlap=None if rate_info is None else rate_info.get("overlap_r"),
+            fixed=fixed,
+        )
         desired = int(detail["desired"])
 
         cooldown = self.policy.cooldown_seconds(ct)
@@ -383,7 +419,8 @@ class DirectBufferReconciler:
             if pod not in stuck and current_hash and pod.get("template_hash") != current_hash
         ]
         idle = [pod for pod in idle_all if pod not in stuck and pod not in outdated]
-        idle_total = len(idle) + len(pending_idle) + in_flight
+        # 다음 요청을 받을 수 있는 것만 버퍼다(in_flight 는 세지 않는다, docstring).
+        idle_total = len(idle) + len(pending_idle)
         # 지우기 전까지는 stuck·outdated 도 자리를 쥔다(active 에 들어 있다).
         free = max(0, cap_value - len(active) - pending_tickets - len(pending_names))
 
@@ -436,10 +473,32 @@ class DirectBufferReconciler:
             "active": len(active),
             "R": reserve,
             "N": capacity,
+            "mode": self.reserve_mode,
+            "rate_r": None if rate_info is None else rate_info.get("rate_r"),
+            "overlap_r": None if rate_info is None else rate_info.get("overlap_r"),
+            "arrivals_n": None if rate_info is None else rate_info.get("arrivals_n"),
+            "lead_s": None if rate_info is None else round(float(rate_info["lead_s"]), 2),
             "cooldown_s": cooldown,
             "hold_s": None if hold is None else round(float(hold), 1),
         }
         return {"create": create, "delete": delete, "record": record}
+
+    def _observed_reserve(self, ct: str) -> Optional[Dict]:
+        """최근 도착 기록과 관측 준비 시간으로 요청률 몫과 겹침 몫을 구한다. 못 구하면 None.
+
+        도착 기록을 못 읽으면(저장소 오류, 기록 기능이 없는 큐) 두 몫 없이 R 과 수요만으로
+        정한다. 그 경우는 로그로 남긴다. 시각은 티켓을 만든 컨트롤러의 벽시계라 여기서도
+        벽시계를 쓴다.
+        """
+        reader = getattr(self.queues, "recent_arrivals", None)
+        if reader is None:
+            return None
+        try:
+            arrivals = list(reader(ct))
+        except Exception as exc:
+            logger.warning("[Warning] operation=recent_arrivals compute_type=%s reason=%r", ct, str(exc))
+            return None
+        return self.policy.observed_reserve(ct, arrivals, time.time(), self.rate_epsilon)
 
     @staticmethod
     def _deletion_order(pod: Dict):
