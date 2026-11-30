@@ -936,12 +936,53 @@ class DirectReconcilerTests(unittest.TestCase):
         self.assertEqual(outcome["record"]["bound_by"], "room")
         self.assertEqual(world.created["idle"], 1)
 
-    def test_does_not_prebuild_while_tickets_are_queued(self):
+    def test_prebuilds_in_room_left_after_queued_tickets(self):
+        """대기 티켓이 있어도 그 티켓들 자리를 남기고 남는 빈자리에는 목표까지 미리 만든다."""
         world = World(capacity=10, reserve=2)
         provider, queues, tickets, allocator, reconciler = make(world)
         world.enqueue(3)
-        reconciler.reconcile_type(CT)
+        outcome = reconciler.reconcile_type(CT)
+        # 수요(대기 3)가 목표다. 대기 3건 자리를 남겨도 빈자리 7 이 남는다.
+        self.assertEqual(outcome["record"]["target"], 3)
+        self.assertEqual(outcome["record"]["spare"], 7)
+        self.assertEqual(world.created["idle"], 3)
+
+    def test_queued_tickets_keep_their_slots_when_n_is_tight(self):
+        """빈자리가 대기 티켓 몫뿐이면(N 이 찬 것과 같다) 놀고 있는 파드를 만들지 않는다."""
+        world = World(capacity=5, reserve=2)
+        for i in range(2):
+            world.add_pod(f"busy-{i}", "assigned", {}, ready=True)
+        provider, queues, tickets, allocator, reconciler = make(world)
+        world.enqueue(3)
+        outcome = reconciler.reconcile_type(CT)
+        self.assertEqual(outcome["record"]["spare"], 0)
         self.assertEqual(world.created["idle"], 0)
+
+    def test_only_the_slot_left_after_queued_tickets_is_filled(self):
+        world = World(capacity=6, reserve=2)
+        for i in range(2):
+            world.add_pod(f"busy-{i}", "assigned", {}, ready=True)
+        provider, queues, tickets, allocator, reconciler = make(world)
+        world.enqueue(3)
+        outcome = reconciler.reconcile_type(CT)
+        # 빈자리 4 중 3 은 대기 티켓 몫이다. 목표 3 이어도 남는 1 만 만든다.
+        self.assertEqual(outcome["record"]["target"], 3)
+        self.assertEqual(outcome["record"]["spare"], 1)
+        self.assertEqual(world.created["idle"], 1)
+
+    def test_idle_the_queue_will_take_is_not_deleted(self):
+        """대기 티켓이 가져갈 놀고 있는 파드는 목표를 넘어 보여도 지우지 않는다."""
+        world = World(capacity=10, reserve=2)
+        for i in range(3):
+            world.add_pod(f"idle-{i}", "idle", {}, ready=True)
+        provider, queues, tickets, allocator, reconciler = make(world)
+        world.enqueue(1)
+        outcome = reconciler.reconcile_type(CT)
+        # 대기 1건이 하나를 가져가면 남는 2개가 목표 2 와 같다.
+        self.assertEqual(outcome["record"]["target"], 2)
+        self.assertEqual(outcome["record"]["deleted"], 0)
+        self.assertEqual(world.created["idle"], 0)
+        self.assertFalse(any(p["terminating"] for p in world.pods.values()))
 
     def test_burst_refills_buffer_while_requests_boot_their_own_pods(self):
         """몰린 요청이 자기 파드를 띄우는 동안 그 파드는 버퍼가 아니다(그 요청 몫이다).
@@ -1012,7 +1053,7 @@ class DirectReconcilerTests(unittest.TestCase):
         self.assertEqual(outcome["record"]["bound_by"], "room")
         self.assertEqual(world.created["idle"], 0)
 
-    def test_no_prebuild_while_queued_even_if_shares_are_high(self):
+    def test_high_shares_fill_only_room_left_after_queued_tickets(self):
         world = World(capacity=10, reserve=2)
         provider, queues, tickets, allocator, reconciler = make(world)
         reconciler.policy.ready_time_quantile = lambda compute_type, quantile=0.9: 5.0
@@ -1020,8 +1061,10 @@ class DirectReconcilerTests(unittest.TestCase):
         queues.recent_arrivals = lambda compute_type: [now - 2.0 + 0.1 * i for i in range(20)]
         world.enqueue(3)
         outcome = reconciler.reconcile_type(CT)
-        self.assertGreater(outcome["record"]["target"], 2)
-        self.assertEqual(world.created["idle"], 0)
+        # 두 몫이 커서 목표는 남은 자리 10 에 묶인다. 대기 3건 자리를 남긴 7 만 만든다.
+        self.assertEqual(outcome["record"]["target"], 10)
+        self.assertEqual(outcome["record"]["spare"], 7)
+        self.assertEqual(world.created["idle"], 7)
 
     def test_target_is_cut_to_room_when_n_is_nearly_full(self):
         world = World(capacity=5, reserve=2)
@@ -1198,12 +1241,22 @@ class DirectReconcilerTests(unittest.TestCase):
         reconciler.reconcile_type(CT)
         self.assertTrue(world.pods["stuck"]["terminating"])
 
-    def test_nothing_to_do_only_when_saturated_and_recent(self):
+    def test_nothing_to_do_is_false_while_queued_with_room(self):
+        """대기 티켓이 있어도 그 자리를 남기고 빈자리가 있으면 거르지 않는다(채울 수 있다)."""
         world = World(capacity=10, reserve=2)
+        provider, queues, tickets, allocator, reconciler = make(world)
+        world.enqueue(1)
+        reconciler.reconcile_type(CT)
+        self.assertFalse(reconciler._nothing_to_do(CT))
+
+    def test_nothing_to_do_only_when_saturated_and_recent(self):
+        # N 1 에 대기 1건: 빈자리가 대기 티켓 몫뿐이라 포화와 같다.
+        world = World(capacity=1, reserve=2)
         provider, queues, tickets, allocator, reconciler = make(world)
         self.assertFalse(reconciler._nothing_to_do(CT))  # 직전 기록 없음
         world.enqueue(1)
-        reconciler.reconcile_type(CT)  # 대기 중이라 만들지 않는다 → idle 0
+        reconciler.reconcile_type(CT)  # 대기 티켓 자리를 남기면 빈자리 0 이라 만들지 않는다 → idle 0
+        self.assertEqual(world.created["idle"], 0)
         self.assertTrue(reconciler._nothing_to_do(CT))
         with world.mu:
             world.queue.clear()
@@ -1215,7 +1268,8 @@ class DirectReconcilerTests(unittest.TestCase):
             reconciler._status[CT]["updated_at"] -= reconciler.resync_seconds
         self.assertFalse(reconciler._nothing_to_do(CT))
         reconciler.reconcile_type(CT)
-        self.assertEqual(world.created["idle"], 2)
+        # 대기가 비면 남은 자리 1 까지 채운다(목표 R 2 가 N 1 에 묶인다).
+        self.assertEqual(world.created["idle"], 1)
 
     def test_disconnected_ticket_does_not_stop_the_buffer(self):
         """폴링을 멈춘 클라이언트의 티켓은 claim 이 건너뛴다. 그것 때문에 미리 만들기를 멈추지 않는다."""

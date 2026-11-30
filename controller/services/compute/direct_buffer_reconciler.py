@@ -230,11 +230,11 @@ class DirectBufferReconciler:
     def _nothing_to_do(self, compute_type: str) -> bool:
         """포화 구간에서 파드 이벤트마다 할당 락을 잡지 않기 위한 거름망.
 
-        대기 티켓이 있으면 미리 만들지 않고, 직전 바퀴에 idle(생성 중 포함)이 하나도
-        없었다면 지울 것도 없다. 이때 이벤트로 깨어난 바퀴는 목록·락·Redis 없이
-        건너뛴다(직전 바퀴의 기록만 본다). 직전 바퀴가 resync 주기보다 오래됐으면 거르지
-        않는다 - 그사이 큐가 비었을 수 있고, 그래서 보충이 늦어지는 것은 그 주기까지다.
-        포화에서 바퀴마다 락을 쥐면 그만큼 할당이 밀린다.
+        직전 바퀴에 대기 티켓이 있었고, 그 티켓들 자리를 남기면 빈자리가 없었고(spare 0),
+        idle(생성 중 포함)도 하나도 없었다면 만들 것도 지울 것도 없다. 이때 이벤트로 깨어난
+        바퀴는 목록·락·Redis 없이 건너뛴다(직전 바퀴의 기록만 본다). 직전 바퀴가 resync
+        주기보다 오래됐으면 거르지 않는다 - 그사이 큐가 비었거나 자리가 났을 수 있고, 그래서
+        보충이 늦어지는 것은 그 주기까지다. 포화에서 바퀴마다 락을 쥐면 그만큼 할당이 밀린다.
         """
         ct = self.queues.normalize_compute_type(compute_type)
         with self._status_lock:
@@ -244,6 +244,8 @@ class DirectBufferReconciler:
         if time.time() - float(last.get("updated_at") or 0.0) >= self.resync_seconds:
             return False
         if int(last.get("idle") or 0) + int(last.get("pending_idle") or 0) - int(last.get("deleted") or 0) > 0:
+            return False
+        if int(last.get("spare") or 0) > 0:
             return False
         return int(last.get("queued") or 0) > 0
 
@@ -303,7 +305,7 @@ class DirectBufferReconciler:
             logger.info(
                 "[DirectBufferTarget] compute_type=%s queued=%s in_flight=%s demand=%s desired=%s "
                 "target=%s bound_by=%s idle=%s idle_ready=%s pending_idle=%s assigned=%s "
-                "pending_tickets=%s active=%s R=%s N=%s mode=%s rate_r=%s overlap_r=%s arrivals_n=%s "
+                "pending_tickets=%s active=%s spare=%s R=%s N=%s mode=%s rate_r=%s overlap_r=%s arrivals_n=%s "
                 "lead_s=%s cooldown_s=%.1f hold_s=%s created=%s deleted=%s",
                 ct,
                 record.get("queued"),
@@ -318,6 +320,7 @@ class DirectBufferReconciler:
                 record.get("assigned"),
                 record.get("pending_tickets"),
                 record.get("active"),
+                record.get("spare"),
                 record.get("R"),
                 record.get("N"),
                 record.get("mode"),
@@ -342,8 +345,11 @@ class DirectBufferReconciler:
         넘어갈 때까지(준비 시간 한 번) 다시 채우기를 시작하지 않아, 이어서 오는 요청이
         사전 준비 파드를 못 만난다.
 
-        대기 티켓이 있으면 미리 만들지 않고, 목표는 남은 자리(N - 받아 간 요청) 이하이며,
-        만드는 수는 빈자리 이하다. 그래서 N 이 차면 놀고 있는 파드는 없다.
+        대기 티켓은 놀고 있는 파드를 먼저 가져간다(할당은 Ready 먼저, 그다음 오래된 것).
+        그래서 그 몫을 뺀 나머지만 다음 요청을 위한 버퍼로 센다. 놀고 있는 파드로 못 받는
+        대기 티켓은 drain 이 그 티켓에 묶어 파드를 만들므로 그 수만큼 빈자리를 남기고,
+        남는 빈자리 안에서만 목표까지 만든다. 목표는 남은 자리(N - 받아 간 요청) 이하다.
+        그래서 N 이 차면(대기 티켓이 빈자리를 다 쓰면) 놀고 있는 파드를 새로 만들지 않는다.
         """
         snapshot = self.provider.snapshot(ct)
         capacity = self.provider.read_capacity(ct)
@@ -424,20 +430,27 @@ class DirectBufferReconciler:
         # 지우기 전까지는 stuck·outdated 도 자리를 쥔다(active 에 들어 있다).
         free = max(0, cap_value - len(active) - pending_tickets - len(pending_names))
 
+        # 대기 티켓이 가져갈 놀고 있는 파드와, 놀고 있는 파드로 못 받아 drain 이 자리를 쓸 티켓.
+        taken_by_queue = min(queued, idle_total)
+        left_idle = idle_total - taken_by_queue
+        uncovered = queued - taken_by_queue
+        # 그 티켓들 자리를 남기고도 남는 빈자리. N 이 차면 0 이다.
+        spare = max(0, free - uncovered)
+
         create: List[str] = []
         delete: List[Dict] = list(stuck)
         hold = None
 
-        if idle_total < target and not queued:
-            # 대기 티켓이 있으면 미리 만들지 않는다 - 그 자리는 drain 이 티켓에 묶어 만든다.
-            count = min(target - idle_total, free)
+        if left_idle < target and spare > 0:
+            count = min(target - left_idle, spare)
             create = [self.provider.new_idle_name(ct) for _ in range(max(0, count))]
-        elif idle_total > target:
+        elif left_idle > target:
             # 창 안의 최댓값보다 많으면 줄인다. 단 이력이 창을 덮기 전(막 리더가 됐거나
             # 막 시작한 직후)에는 그 사이 더 높은 목표가 있었는지 모르므로 기다린다.
+            # 대기 티켓이 가져갈 몫은 지우지 않는다.
             hold = self.policy.cooldown_blocks_scale_down(ct, target, cooldown)
             if hold is None:
-                excess = min(idle_total - target, len(idle))
+                excess = min(left_idle - target, len(idle))
                 # 아직 Ready 가 아닌 것(쓸 수 없는 것)부터, 그다음 가장 최근에 만든 것.
                 delete.extend(sorted(idle, key=self._deletion_order)[: max(0, excess)])
 
@@ -471,6 +484,7 @@ class DirectBufferReconciler:
             "pending_tickets": pending_tickets,
             "pending_requests": pending_requests,
             "active": len(active),
+            "spare": spare,
             "R": reserve,
             "N": capacity,
             "mode": self.reserve_mode,
