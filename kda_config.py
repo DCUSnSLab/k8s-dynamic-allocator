@@ -79,3 +79,34 @@ if c is not None:
     c.KubeSSH.debug = False
     c.KubeSSH.authenticator_class = DummyAuthenticator
     c.KubeSSH.default_namespace = DEFAULT_NAMESPACE
+
+    # 사용자 파드 shell 컨테이너의 자원을 환경 변수로 바꾼다(재실험에서 사용자 수마다 크기가 다름).
+    # KDA_USER_POD_CPU_REQUEST, KDA_USER_POD_CPU_LIMIT, KDA_USER_POD_MEMORY_REQUEST, KDA_USER_POD_MEMORY_LIMIT 중
+    # 준 것만 바꾸고, 하나도 없으면 kubessh 의 기본 틀을 그대로 쓴다. 노드 선택과 나머지 틀은 바꾸지 않는다.
+    # 예: Baseline 50명은 요청 = 한도 1코어, 8550Mi(자원 상한 50코어, 418GiB 를 50명으로 나눈 값).
+    _user_pod_sizes = {
+        key: os.getenv("KDA_USER_POD_" + key)
+        for key in ("CPU_REQUEST", "CPU_LIMIT", "MEMORY_REQUEST", "MEMORY_LIMIT")
+    }
+    if any(_user_pod_sizes.values()):
+        import copy
+
+        # pyrefly: ignore [missing-import]
+        from kubessh.pod import UserPod
+
+        _trait = UserPod.class_traits()["pod_template"]
+        try:
+            _template = _trait.default()  # traitlets 5 에서는 default_value 가 비어 있을 수 있다
+        except Exception:
+            _template = _trait.default_value
+        _template = copy.deepcopy(_template)
+        _shell = [ctn for ctn in _template["spec"]["containers"] if ctn.get("name") == "shell"]
+        if len(_shell) != 1:
+            raise RuntimeError("사용자 파드 틀에서 shell 컨테이너를 찾지 못함")
+        _resources = _shell[0].setdefault("resources", {})
+        for _kind, _field in (("CPU", "cpu"), ("MEMORY", "memory")):
+            for _part, _section in (("REQUEST", "requests"), ("LIMIT", "limits")):
+                _value = _user_pod_sizes[_kind + "_" + _part]
+                if _value:
+                    _resources.setdefault(_section, {})[_field] = _value
+        c.UserPod.pod_template = _template
