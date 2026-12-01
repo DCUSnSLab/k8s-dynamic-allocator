@@ -13,3 +13,5 @@ spec:
               value: kda-test
             - name: USER_POD_STORAGE_CLASS
               value: normal-r3
+            - name: KDA_USER_PVC_SIZE
+              value: 10Gi
