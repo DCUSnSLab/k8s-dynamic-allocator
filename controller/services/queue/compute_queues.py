@@ -343,6 +343,9 @@ class ComputeQueues:
     def _compute_ticket_key(self, compute_pod: str) -> str:
         return f"{self.prefix}:compute-ticket:{compute_pod}"
 
+    def _release_lock_key(self, ticket_id: str) -> str:
+        return f"{self.prefix}:release-lock:{ticket_id}"
+
     def register_compute_types(self, compute_types: Iterable[str]) -> List[str]:
         normalized = []
         for compute_type in compute_types:

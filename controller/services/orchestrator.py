@@ -83,9 +83,9 @@ logger = logging.getLogger(__name__)
 
 class Orchestrator:
     def __init__(self):
-        # exp-warm-buffer: Deployment 없이 컨트롤러가 버퍼 파드를 직접 만들고 지운다.
-        # 리더의 조정 스레드가 놀고 있는 파드 수를 정책 목표에 맞추고, 할당은 두
-        # 복제본이 할당 락 아래에서 한다(cold start 와 같은 방식).
+        # exp-reuse: 제안(Deployment 없이 컨트롤러가 버퍼 파드를 직접 만들고 지운다)에
+        # 재사용을 더했다. 사용자가 반납한 파드는 정리한 뒤 idle 로 되돌리고, 목표를 넘는
+        # idle 은 리더가 제안과 같은 식으로 줄인다. 할당은 두 복제본이 할당 락 아래에서 한다.
         self.provider = DirectBufferProvider()
         self.queues = ComputeQueues()
         self.tickets = self.queues.tickets
@@ -237,6 +237,18 @@ class Orchestrator:
         return self.compute_manager.release_compute_pod(
             compute_pod=compute_pod,
             request_context=request_context,
+        )
+
+    def return_compute_pod(
+        self,
+        compute_pod: str,
+        request_context: Optional[Dict[str, object]] = None,
+        ticket_id: str = "",
+    ) -> Dict:
+        return self.compute_manager.return_compute_pod(
+            compute_pod=compute_pod,
+            request_context=request_context,
+            ticket_id=ticket_id,
         )
 
     def process_wait_queues(self) -> Dict:
