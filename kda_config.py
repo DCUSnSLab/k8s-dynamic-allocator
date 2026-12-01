@@ -110,3 +110,24 @@ if c is not None:
                 if _value:
                     _resources.setdefault(_section, {})[_field] = _value
         c.UserPod.pod_template = _template
+
+    # 사용자 PVC 크기를 환경 변수 KDA_USER_PVC_SIZE(예: 10Gi)로 바꾼다. kubessh 의 PVC 틀은 5Gi 로 고정이라 실험 작업 7종이 든
+    # 사용자 파드 이미지의 복사본과 작업 입력, run 하나의 결과물이 들어가지 않는다. 비우면 kubessh 의 틀을 그대로 쓴다.
+    _pvc_size = (os.getenv("KDA_USER_PVC_SIZE") or "").strip()
+    if _pvc_size:
+        import copy
+
+        # pyrefly: ignore [missing-import]
+        from kubessh.pod import UserPod
+
+        _pvc_trait = UserPod.class_traits()["pvc_templates"]
+        try:
+            _pvc_templates = _pvc_trait.default()
+        except Exception:
+            _pvc_templates = _pvc_trait.default_value
+        _pvc_templates = copy.deepcopy(list(_pvc_templates))
+        if not _pvc_templates:
+            raise RuntimeError("사용자 PVC 틀이 비어 있음")
+        for _pvc in _pvc_templates:
+            _pvc.setdefault("spec", {}).setdefault("resources", {}).setdefault("requests", {})["storage"] = _pvc_size
+        c.UserPod.pvc_templates = _pvc_templates
