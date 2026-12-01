@@ -190,6 +190,19 @@ def pod_summary(pod: dict[str, Any]) -> dict[str, Any] | None:
         "cpu_request": _sum_quantity(containers, "requests", "cpu"),
         "memory_limit": _sum_quantity(containers, "limits", "memory"),
         "memory_request": _sum_quantity(containers, "requests", "memory"),
+        # 컨테이너 재시작 수와 마지막 종료 이유(예: shell OOMKilled). 파드가 나중에 지워지면(Idle timeout 등)
+        # 상태도 사라지므로 감시하는 동안 남긴다. 재시작이 없으면 0 과 빈 목록이다.
+        "restart_count": sum(int(s.get("restartCount") or 0) for s in status.get("containerStatuses") or []),
+        "last_terminated": [
+            {
+                "container": s.get("name"),
+                "reason": ((s.get("lastState") or {}).get("terminated") or {}).get("reason"),
+                "exit_code": ((s.get("lastState") or {}).get("terminated") or {}).get("exitCode"),
+                "finished_at": ((s.get("lastState") or {}).get("terminated") or {}).get("finishedAt"),
+            }
+            for s in status.get("containerStatuses") or []
+            if (s.get("lastState") or {}).get("terminated")
+        ],
     }
 
 
