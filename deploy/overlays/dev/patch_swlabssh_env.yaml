@@ -11,7 +11,11 @@ spec:
           env:
             - name: K8S_NAMESPACE
               value: kda-test
+            # 사용자 PVC 는 NFS 서버 폴더(deploy/base/nfs-server.yaml, StorageClass 는
+            # deploy/cluster/kda-nfs-storageclass.yaml). 이미 있는 PVC 는 만들 때의 저장소를
+            # 그대로 쓰므로 이 값은 새로 만드는 PVC 에만 적용된다.
             - name: USER_POD_STORAGE_CLASS
-              value: normal-r3
+              value: kda-nfs
+            # NFS 는 크기 제한이 없어 이름뿐이다.
             - name: KDA_USER_PVC_SIZE
               value: 10Gi
