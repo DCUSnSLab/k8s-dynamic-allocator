@@ -49,6 +49,8 @@ pipeline {
 
         DEPLOY_NAMESPACE = 'kda-test'
         DEPLOY_STORAGE_CLASS = 'normal-r3'
+        // 사용자 PVC 의 StorageClass(NFS 서버 폴더). 위 값은 Redis, 로그, NFS 서버 데이터 PVC 용이다.
+        DEPLOY_USER_STORAGE_CLASS = 'kda-nfs'
         DEPLOY_OVERLAY = 'deploy/overlays/dev'
         DEPLOY_LOCK = 'kda-deploy-dev'
         DEPLOY_STAGE_LABEL = 'k8s-dynamic-allocator/deploy-stage'
@@ -78,6 +80,7 @@ pipeline {
                     env.COMPUTE_POD_IMAGE = "${env.HARBOR_PROJECT}/compute_pod:${env.IMAGE_TAG}"
                     env.USER_POD_IMAGE = "${env.HARBOR_PROJECT}/user_pod:${env.IMAGE_TAG}"
                     env.SWLABSSH_IMAGE = "${env.HARBOR_PROJECT}/swlabssh:${env.IMAGE_TAG}"
+                    env.NFS_SERVER_IMAGE = "${env.HARBOR_PROJECT}/nfs_server:${env.IMAGE_TAG}"
 
                     def userCauses = currentBuild.getBuildCauses(
                         'hudson.model.Cause$UserIdCause'
@@ -159,6 +162,19 @@ pipeline {
                         }
                     }
                 }
+
+                stage('nfs_server') {
+                    steps {
+                        script {
+                            dockerBuild(
+                                'nfs_server',
+                                'deploy/docker/nfs-server/Dockerfile',
+                                '.',
+                                ''
+                            )
+                        }
+                    }
+                }
             }
         }
 
@@ -214,7 +230,7 @@ pipeline {
                         "https://${env.HARBOR_REGISTRY}",
                         env.HARBOR_CREDENTIALS_ID
                     ) {
-                        ['compute_pod', 'user_pod', 'controller', 'swlabssh'].each {
+                        ['compute_pod', 'user_pod', 'controller', 'swlabssh', 'nfs_server'].each {
                             dockerPush(it)
                         }
                     }

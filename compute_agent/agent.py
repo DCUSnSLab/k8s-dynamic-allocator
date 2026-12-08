@@ -72,7 +72,7 @@ def _load_config_defaults(config_file):
 _load_config_defaults(_extract_config_file(sys.argv))
 
 from session_handler import session_handler
-from workspace_connector import WorkspaceConnector
+from workspace_connector import WorkspaceConnector, workspace_mount_mode
 
 HTTP_PORT = int(os.getenv("COMPUTE_AGENT_HTTP_PORT") or os.getenv("COMPUTE_AGENT_PORT", "8080"))
 TCP_TERMINAL_PORT = int(os.getenv("COMPUTE_AGENT_TCP_PORT", "8081"))
@@ -437,6 +437,8 @@ async def _run_scrub() -> JSONResponse:
 @app.on_event("startup")
 async def startup():
     logger.info("Compute Agent starting...")
+    # 잘못된 값이면 첫 세션이 아니라 여기서 멈춘다(파드가 Ready 가 되지 않는다).
+    logger.info("Workspace mount mode: %s", workspace_mount_mode())
 
     if not workspace_connector.setup_ssh_key():
         logger.error("Compute Agent startup failed: SSH key setup was unsuccessful")

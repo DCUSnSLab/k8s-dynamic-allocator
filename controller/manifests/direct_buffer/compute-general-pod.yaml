@@ -30,6 +30,18 @@ spec:
     image: harbor.cu.ac.kr/k8s_dynamic_allocator/compute_pod:latest
     imagePullPolicy: Always
     args: ["python3", "agent.py", "--config-file", "kda_config.py"]
+    # 사용자 작업 공간은 NFS 서버(deploy/base/nfs-server.yaml)에서 사용자 PVC 폴더를 직접
+    # mount 한다. 경로는 StorageClass kda-nfs 의 subDir 규칙(네임스페이스/PVC 이름)과 같다.
+    # sshfs 로 바꾸면 이전 방식(사용자 파드 sshd 로 루트 mount)으로 돌아간다.
+    env:
+    - name: KDA_WORKSPACE_MOUNT
+      value: nfs
+    - name: KDA_NFS_SERVER
+      value: kda-nfs
+    - name: KDA_NFS_NAMESPACE
+      valueFrom:
+        fieldRef:
+          fieldPath: metadata.namespace
     ports:
     - containerPort: 8080
       name: agent

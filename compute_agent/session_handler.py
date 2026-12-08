@@ -282,6 +282,9 @@ class SessionHandler:
         ready_at = None
         mount_context = self._mount_context_snapshot()
         mount_user_pod_ip = mount_context.get("user_pod_ip") or client_ip
+        # nfs 방식은 사용자 파드 이름으로 PVC 경로를 정한다. 비어 있으면 대신할 값이 없으므로
+        # 마운트 단계에서 오류로 끝난다(sshfs 의 client_ip 대체와 다르다).
+        mount_user_pod = mount_context.get("user_pod") or ""
 
         logger.info("[ConnectionOpened] client_ip=%s", client_ip)
 
@@ -398,7 +401,7 @@ class SessionHandler:
 
                 # 3. Mount Namespace & Chroot 환경 구성
                 # unshare -> mount -> chroot -> chdir 수행
-                WorkspaceConnector.setup_chroot_namespace(mount_user_pod_ip, cwd=cwd)
+                WorkspaceConnector.setup_chroot_namespace(mount_user_pod_ip, cwd=cwd, user_pod=mount_user_pod)
 
             mount_setup_started = time.perf_counter()
             process = subprocess.Popen(
