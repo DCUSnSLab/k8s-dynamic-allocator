@@ -4,6 +4,8 @@ set -eu
 
 namespace="${DEPLOY_NAMESPACE}"
 storage_class="${DEPLOY_STORAGE_CLASS}"
+# 사용자 PVC 의 StorageClass(NFS 서버 폴더). 위 값은 Redis, 로그, NFS 서버 데이터 PVC 용이다.
+user_storage_class="${DEPLOY_USER_STORAGE_CLASS:-${DEPLOY_STORAGE_CLASS}}"
 overlay="${DEPLOY_OVERLAY}"
 stage_label="${DEPLOY_STAGE_LABEL}"
 buffer_reserve="${BUFFER_RESERVE}"
@@ -17,7 +19,7 @@ applied_stages="${WORKSPACE}/.kda-deploy-applied-stages-${BUILD_NUMBER}.txt"
 # The ordered rollout below must cover every one of these. The coverage
 # check only asserts that each resource carries a stage label, not that
 # its stage is applied, so a stage dropped from the rollout would pass.
-deploy_stages="bootstrap logging redis controller swlabssh"
+deploy_stages="bootstrap logging redis nfs controller swlabssh"
 
 for required_command in kubectl sed grep sort diff wc tr; do
     if ! command -v "${required_command}" >/dev/null 2>&1; then
@@ -94,6 +96,7 @@ apply_stage() {
 echo '[Preflight] Verify cluster prerequisites'
 kubectl get namespace "${namespace}" >/dev/null
 kubectl get storageclass "${storage_class}" >/dev/null
+kubectl get storageclass "${user_storage_class}" >/dev/null
 kubectl get secret compute-ssh-key -n "${namespace}" >/dev/null
 kubectl get configmap compute-public-key -n "${namespace}" >/dev/null
 
@@ -129,6 +132,7 @@ require_can_i patch clusterrolebindings.rbac.authorization.k8s.io ""
 
 verify_existing_pvc_storage_class controller-queue-redis-data
 verify_existing_pvc_storage_class logs-pvc
+verify_existing_pvc_storage_class kda-nfs-data
 
 test -f "${kustomization}"
 cp "${kustomization}" "${kustomization_backup}"
@@ -143,6 +147,7 @@ kubectl kustomize "${overlay}" > "${rendered}"
 test -s "${rendered}"
 grep -F "${CONTROLLER_IMAGE}" "${rendered}" >/dev/null
 grep -F "${SWLABSSH_IMAGE}" "${rendered}" >/dev/null
+grep -F "${NFS_SERVER_IMAGE}" "${rendered}" >/dev/null
 
 # 이 arm 은 Deployment 가 없어 R/N 을 컨트롤러 env 로 받는다. 적용 전에 넣어 rollout 을
 # 한 번만 한다(적용 뒤 set env 로 바꾸면 두 번 돌고, 그 사이 컨트롤러는 N 없이 뜬다).
@@ -165,9 +170,11 @@ for required_resource in \
     deployment.apps/controller \
     deployment.apps/controller-queue-redis \
     deployment.apps/swlabssh \
+    deployment.apps/kda-nfs \
     daemonset.apps/fluent-bit \
     service/controller-service \
-    service/swlabssh
+    service/swlabssh \
+    service/kda-nfs
 do
     if ! grep -Fxq "${required_resource}" "${all_resources}"; then
         echo "[ValidateFailed] required resource is missing from the render: ${required_resource}"
@@ -226,6 +233,12 @@ kubectl rollout status daemonset/fluent-bit \
 
 apply_stage redis
 kubectl rollout status deployment/controller-queue-redis \
+    -n "${namespace}" --timeout=5m
+
+# 사용자 파드(PVC)와 연산 파드가 이 서버를 mount 하므로 그보다 먼저 띄운다. 서버가 다시 뜨면
+# 붙어 있던 mount 는 hard 라 기다렸다가 이어진다(NFSv4 grace 동안 새 열기가 멈춘다).
+apply_stage nfs
+kubectl rollout status deployment/kda-nfs \
     -n "${namespace}" --timeout=5m
 
 apply_stage controller
@@ -309,6 +322,10 @@ test "${actual_controller_image}" = "${CONTROLLER_IMAGE}"
 # compute 이미지는 Deployment 에 실리지 않는다. 컨트롤러가 그 이미지로 파드를 직접
 # 만들므로 컨트롤러 env 가 기준이다(아래 runtime_compute_image).
 test "${actual_swlabssh_image}" = "${SWLABSSH_IMAGE}"
+actual_nfs_server_image=$(kubectl get deployment/kda-nfs \
+    -n "${namespace}" \
+    -o jsonpath='{.spec.template.spec.containers[?(@.name=="nfs-server")].image}')
+test "${actual_nfs_server_image}" = "${NFS_SERVER_IMAGE}"
 
 actual_buffer_reserve=$(kubectl exec -n "${namespace}" deployment/controller -- \
     sh -c 'printf "%s" "$BUFFER_RESERVE"')
@@ -328,7 +345,7 @@ runtime_user_storage_class=$(kubectl exec -n "${namespace}" \
     sh -c 'printf "%s" "$USER_POD_STORAGE_CLASS"')
 test "${runtime_compute_image}" = "${COMPUTE_POD_IMAGE}"
 test "${runtime_user_image}" = "${USER_POD_IMAGE}"
-test "${runtime_user_storage_class}" = "${storage_class}"
+test "${runtime_user_storage_class}" = "${user_storage_class}"
 
 ssh_node_port=$(kubectl get service/swlabssh \
     -n "${namespace}" \

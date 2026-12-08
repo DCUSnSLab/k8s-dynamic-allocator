@@ -11,6 +11,8 @@ images:
     newTag: latest
   - name: harbor.cu.ac.kr/k8s_dynamic_allocator/swlabssh
     newTag: latest
+  - name: harbor.cu.ac.kr/k8s_dynamic_allocator/nfs_server
+    newTag: latest
 
 patches:
   - path: patch_controller_env.yaml
