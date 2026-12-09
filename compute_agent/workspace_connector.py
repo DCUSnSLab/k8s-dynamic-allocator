@@ -65,7 +65,8 @@ ROOT_EMPTY_DIRS = {"root": 0o700, "run": 0o755, "mnt": 0o755, "opt": 0o755, "srv
 NFS_MOUNT_PATH = "/mnt/nfs"
 # 사용자 파드의 /tmp 는 PVC 밖(컨테이너 안)이라 NFS 로는 공유되지 않는다. 연산 파드
 # 디스크에 폴더 하나를 두고 이 파드의 세션들이 같이 쓴다. 메모리(tmpfs)에 두면 연산
-# 파드 메모리 한도에 잡히므로 디스크로 둔다. 파드를 지우는 방식에서는 파드와 같이 사라진다.
+# 파드 메모리 한도에 잡히므로 디스크로 둔다. 파드를 지우는 방식에서는 파드와 같이 사라지고,
+# 파드를 다시 쓰는 방식에서는 반납 정리(clear_session_leftovers)가 비운다.
 SESSION_TMP_PATH = "/var/lib/kda-session-tmp"
 CHROOT_TMPFS_OPTIONS = b"size=64m,mode=755"
 DEFAULT_NFS_MOUNT_OPTIONS = "vers=4.1,hard,proto=tcp"
@@ -301,12 +302,16 @@ class WorkspaceConnector:
         """세션이 자기 mount namespace 밖에 남길 수 있는 것을 지운다.
 
         /dev 를 통째로 bind 하고 IPC namespace 는 나누지 않으므로 /dev/shm,
-        /dev/mqueue 와 SysV IPC 는 다음 사용자와 공유된다. /mnt/chroot 는
+        /dev/mqueue 와 SysV IPC 는 다음 사용자와 공유된다. nfs 방식의 세션 /tmp
+        (SESSION_TMP_PATH)도 연산 파드 디스크라 같다. /mnt/chroot 는
         agent 쪽에서는 빈 디렉터리여야 하지만, 마운트가 걸려 있으면 그 너머가
         User Pod 의 파일이므로 지우지 않는다. SysV IPC 를 비웠는지 돌려준다.
         """
         WorkspaceConnector._clear_directory(WorkspaceConnector.SHM_PATH, proc_root)
         WorkspaceConnector._clear_directory(WorkspaceConnector.MQUEUE_PATH, proc_root)
+        # nfs 방식의 세션 /tmp 는 연산 파드 디스크에 있어 파드를 다시 쓰면 다음 사용자에게 남는다.
+        # sshfs 방식에서는 이 폴더가 없어 아무것도 하지 않는다.
+        WorkspaceConnector._clear_directory(SESSION_TMP_PATH, proc_root)
         ipc_cleared = WorkspaceConnector._clear_sysv_ipc()
         if not WorkspaceConnector._mount_points_under(WorkspaceConnector.CHROOT_PATH, proc_root):
             WorkspaceConnector._clear_directory(WorkspaceConnector.CHROOT_PATH, proc_root)
@@ -368,6 +373,7 @@ class WorkspaceConnector:
             "chroot_empty": self._is_empty_dir(self.CHROOT_PATH),
             "dev_shm_empty": self._is_empty_dir(self.SHM_PATH),
             "dev_mqueue_empty": self._is_empty_dir(self.MQUEUE_PATH),
+            "session_tmp_empty": self._is_empty_dir(SESSION_TMP_PATH),
             "sysv_ipc_empty": self._sysv_ipc_empty(proc_root),
             "dev_unchanged": self._dev_unchanged(),
         }
