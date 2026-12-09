@@ -11,7 +11,8 @@ for image in \
     "${CONTROLLER_IMAGE}" \
     "${COMPUTE_POD_IMAGE}" \
     "${USER_POD_IMAGE}" \
-    "${SWLABSSH_IMAGE}"
+    "${SWLABSSH_IMAGE}" \
+    "${NFS_SERVER_IMAGE}"
 do
     docker image inspect "${image}" >/dev/null
 done
@@ -34,9 +35,9 @@ from services.compute.manifest_images import override_compute_agent_image
 expected_image = os.environ["EXPECTED_COMPUTE_POD_IMAGE"]
 assert settings.COMPUTE_POD_IMAGE == expected_image
 
+# 컨트롤러가 직접 만드는 compute 파드의 템플릿.
 for path in (
-    "/app/manifests/compute-general.yaml",
-    "/app/manifests/cold_start/compute-general-pod.yaml",
+    "/app/manifests/direct_buffer/compute-general-pod.yaml",
 ):
     with open(path, encoding="utf-8") as manifest_file:
         workload = yaml.safe_load(manifest_file)
@@ -60,7 +61,7 @@ PY
 echo '[Verify] swlabssh image and new User Pod/PVC contract'
 docker run --rm -i \
     -e K8S_NAMESPACE="${DEPLOY_NAMESPACE}" \
-    -e USER_POD_STORAGE_CLASS="${DEPLOY_STORAGE_CLASS}" \
+    -e USER_POD_STORAGE_CLASS="${DEPLOY_USER_STORAGE_CLASS:-${DEPLOY_STORAGE_CLASS}}" \
     -e EXPECTED_USER_POD_IMAGE="${USER_POD_IMAGE}" \
     "${SWLABSSH_IMAGE}" \
     python - <<'PY'

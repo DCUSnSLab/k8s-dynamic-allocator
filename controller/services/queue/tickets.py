@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import random
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -18,6 +19,8 @@ except Exception:  # pragma: no cover - import fallback for local analysis
         pass
 
 logger = logging.getLogger(__name__)
+
+WAIT_ABANDONED_REASON = "Client stopped polling for the wait timeout"
 
 
 def _utc_now() -> datetime:
@@ -58,10 +61,24 @@ class Tickets:
     ACTIVE_STATES = {"queued", "allocating"}
     TRANSIENT_STATES = ACTIVE_STATES | FINAL_STATES
 
+    # 상태 전이의 낙관적 잠금 재시도. 실패의 대가가 크다 - 커밋이 깨지면 이미
+    # Ready 이고 마운트까지 끝난 파드를 버리고 요청이 큐로 돌아간다. 그래서 몇 번
+    # 더 시도하는 쪽이 싸다. 손으로 고른 숫자가 아니라 "경합이 풀릴 때까지"를
+    # 지수 백오프로 덮는 값이다: 0.01초에서 시작해 6번이면 0.3초 남짓을 덮고,
+    # 실측 경합(한 패스의 큐 쓰기 묶음)은 그보다 짧다.
+    TRANSITION_ATTEMPTS = 6
+    TRANSITION_BACKOFF_SECONDS = 0.01
+
     # HSET has no "only if the key exists" form, so guard it in one round trip.
+    # A waiting ticket's TTL is renewed too, so a long queue never expires the
+    # ticket of a client that is still polling; assigned tickets keep their own.
     TOUCH_POLL_SCRIPT = (
-        "if redis.call('EXISTS', KEYS[1]) == 1 then "
-        "redis.call('HSET', KEYS[1], ARGV[1], ARGV[2]); return 1 end; return 0"
+        "local status = redis.call('HGET', KEYS[1], 'status'); "
+        "if not status then return 0 end; "
+        "redis.call('HSET', KEYS[1], ARGV[1], ARGV[2]); "
+        "if status == 'queued' or status == 'allocating' then "
+        "redis.call('EXPIRE', KEYS[1], ARGV[3]) end; "
+        "return 1"
     )
 
     def __init__(self, queue):
@@ -78,12 +95,11 @@ class Tickets:
         ticket["ticket_id"] = ticket_id
         ticket["retry_count"] = safe_int(ticket.get("retry_count"), 0)
         ticket["max_retries"] = safe_int(ticket.get("max_retries"), self.queue.max_retries)
-        ticket["ingress_ts_ms"] = safe_int(ticket.get("ingress_ts_ms"), 0)
+        ticket["request_at_ms"] = safe_int(ticket.get("request_at_ms"), 0)
         ticket["last_poll_ms"] = safe_int(ticket.get("last_poll_ms"), 0)
         for field in (
             "created_at",
             "updated_at",
-            "wait_deadline",
             "claimed_at",
             "allocation_deadline",
             "assigned_at",
@@ -115,9 +131,8 @@ class Tickets:
             "request_id": "",
             "request_label": "",
             "ticket_short": "",
-            "ingress_ts_ms": "0",
+            "request_at_ms": "0",
             "last_poll_ms": "0",
-            "wait_deadline": "",
             "claimed_by": "",
             "claim_token": "",
             "claimed_at": "",
@@ -147,7 +162,7 @@ class Tickets:
         user_pod_ip: str,
         compute_type: Optional[str] = None,
         request_id: Optional[str] = None,
-        ingress_ts_ms: Optional[int] = None,
+        request_at_ms: Optional[int] = None,
         ticket_id: Optional[str] = None,
     ) -> Dict[str, object]:
         compute_type_value = self.queue.normalize_compute_type(compute_type)
@@ -164,10 +179,11 @@ class Tickets:
             request_id=request_id or "",
             request_label=request_label,
             ticket_short=ticket_short,
-            ingress_ts_ms=ingress_ts_ms or 0,
-            wait_deadline=(_utc_now() + timedelta(seconds=self.queue.wait_timeout_seconds)).isoformat(),
+            request_at_ms=request_at_ms or 0,
         )
         client = self.queue._redis_client()
+        created_at = time.time()
+        arrivals_key = self.queue._arrivals_key(compute_type_value)
         try:
             pipe = client.pipeline(transaction=True)
             pipe.hset(self.queue._ticket_key(ticket_id_value), mapping=ticket)
@@ -178,6 +194,10 @@ class Tickets:
             )
             pipe.sadd(self.queue._active_key(compute_type_value), ticket_id_value)
             pipe.sadd(self.queue._types_key(), compute_type_value)
+            # 동적 R(요청률 몫, 겹침 몫)용 도착 기록. 같은 티켓 ID 는 처음 시각으로 한 번만
+            # 남고, 최근 ARRIVAL_KEEP 건만 둔다.
+            pipe.zadd(arrivals_key, {ticket_id_value: created_at}, nx=True)
+            pipe.zremrangebyrank(arrivals_key, 0, -(self.queue.ARRIVAL_KEEP + 1))
             pipe.execute()
             return self.get_ticket(ticket_id_value) or {"ticket_id": ticket_id_value, **ticket}
         except RedisError as exc:
@@ -293,6 +313,7 @@ class Tickets:
                 self.queue._ticket_key(ticket_id),
                 "last_poll_ms",
                 str(int(time.time() * 1000)),
+                str(self.queue.ticket_ttl_seconds),
             )
         except RedisError as exc:
             logger.warning(
@@ -328,13 +349,23 @@ class Tickets:
         active_key = self.queue._active_key(queue_compute_type) if queue_compute_type else None
         expected = {status.lower() for status in expected_statuses}
 
-        for _ in range(3):
+        # 큐와 active 집합은 그 "내용을 읽어 결정을 바꾸는" 경우에만 감시한다 -
+        # ensure_in_queue 가 _queue_contains 를 트랜잭션 안에서 읽는 그 경우뿐이다.
+        # 전에는 항상 감시했는데, 그 두 키는 compute type 전체가 공유하므로 다른
+        # 티켓이 큐에 들어오거나 빠지기만 해도 내 커밋이 충돌로 깨졌다. 실측에서
+        # 8시간에 366건이 그렇게 실패했고(할당의 10.6%, 피크가 심한 구간에 150건),
+        # 실패하면 이미 Ready 이고 마운트까지 끝난 파드를 버리고 요청을 큐로 되돌린다.
+        # ZREM 과 SREM 은 멤버를 지정해 지우므로 동시 변경과 무관하게 안전하고,
+        # 감시할 이유가 없다.
+        watch_shared = bool(ensure_in_queue)
+
+        for attempt in range(self.TRANSITION_ATTEMPTS):
             try:
                 with client.pipeline() as pipe:
                     watch_keys = [ticket_key]
-                    if queue_key:
+                    if watch_shared and queue_key:
                         watch_keys.append(queue_key)
-                    if active_key:
+                    if watch_shared and active_key:
                         watch_keys.append(active_key)
                     pipe.watch(*watch_keys)
                     raw = pipe.hgetall(ticket_key)
@@ -377,6 +408,16 @@ class Tickets:
                     pipe.execute()
                     return self.get_ticket(ticket_id)
             except WatchError:
+                # 지터를 준 백오프. 전에는 대기 없이 3번이었는데, 충돌이란 곧 다른
+                # 쓰기가 진행 중이라는 뜻이라 즉시 재시도는 같은 경합에 다시 뛰어든다.
+                # 지터가 없으면 동시에 깨진 호출들이 같은 박자로 재시도해 서로를
+                # 계속 깨뜨린다.
+                if attempt + 1 < self.TRANSITION_ATTEMPTS:
+                    time.sleep(
+                        self.TRANSITION_BACKOFF_SECONDS
+                        * (2 ** attempt)
+                        * (0.5 + random.random())
+                    )
                 continue
         raise QueueUnavailableError(f"Failed to update ticket {ticket_id}: concurrent modification detected")
 
@@ -449,6 +490,47 @@ class Tickets:
             },
         )
 
+    def record_allocating_pod(
+        self,
+        ticket_id: str,
+        compute_pod: str,
+        claim_token: Optional[str] = None,
+    ) -> Optional[Dict[str, object]]:
+        """할당 중인 티켓에 파드 이름만 적는다(IP 는 Ready 뒤에 mark_allocating 이 적는다).
+
+        요청 파드는 만들기 전에 이름을 적는다. 그래야 N 계산이 이 claim 과 생성 중 예약을
+        같은 파드로 알아보고 한 번만 센다. 상태·claim 토큰·마감은 건드리지 않으므로 곧
+        정리될 claim 을 연장하지 않는다.
+        """
+        ticket = self.get_ticket(ticket_id)
+        if not ticket:
+            return None
+        return self._ticket_transition(
+            ticket_id,
+            compute_type=self.queue.normalize_compute_type(ticket.get("compute_type")),
+            expected_statuses={"allocating"},
+            expected_claim_token=claim_token or ticket.get("claim_token") or None,
+            updates={"compute_pod": compute_pod},
+        )
+
+    def extend_allocation_deadline(self, ticket_id: str, claim_token: str) -> bool:
+        """Keep an allocating claim alive while its compute pod is still starting.
+
+        Returns False once the claim is lost (cancelled, failed, or reclaimed by
+        another worker), so the caller can stop waiting and delete its pod.
+        """
+        ticket = self._ticket_transition(
+            ticket_id,
+            expected_statuses={"allocating"},
+            expected_claim_token=claim_token,
+            updates={
+                "allocation_deadline": (
+                    _utc_now() + timedelta(seconds=self.queue.allocating_ttl_seconds)
+                ).isoformat(),
+            },
+        )
+        return ticket is not None
+
     def requeue_ticket(
         self,
         ticket_id: str,
@@ -465,7 +547,7 @@ class Tickets:
         if status in self.FINAL_STATES:
             return ticket
         if self.queue.is_wait_timeout_expired(ticket):
-            return self.mark_failed(ticket_id, reason or "Queue wait timeout exceeded")
+            return self.mark_failed(ticket_id, reason or WAIT_ABANDONED_REASON)
 
         compute_type = self.queue.normalize_compute_type(ticket.get("compute_type"))
         retry_count = safe_int(ticket.get("retry_count"), 0)

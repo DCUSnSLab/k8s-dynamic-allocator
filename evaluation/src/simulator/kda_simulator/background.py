@@ -21,6 +21,10 @@ import time
 running = True
 
 
+# 리눅스 CFS 가 CPU 할당량을 나눠 주는 주기. 커널 기본값이고 우리가 고른 수가 아니다.
+# 부하를 이 주기에 맞춰 나누면 한 조각이 요구하는 CPU 가 limit 아래로 내려간다.
+CFS_PERIOD_SECONDS = 0.1
+
 def stop(_signum, _frame):
     global running
     running = False
@@ -59,11 +63,31 @@ def main():
 
     while running:
         cycle_started = time.monotonic()
-        busy_until = cycle_started + args.cpu_busy_seconds
+        # 벽시계가 아니라 CPU 시간으로 센다. user pod 의 CPU limit 은 200m 이고 이
+        # 루프는 단일 스레드라 1코어를 요구하므로, 도는 내내 throttle 된다. 벽시계로
+        # 재면 0.2초가 지나는 동안 CPU 는 40ms 밖에 못 써서 의도한 부하의 1/5 만
+        # 걸렸다 (의도 20m, 실측 평균 4~8m). CPU 시간으로 세면 throttle 되는 만큼
+        # 벽시계가 늘어날 뿐 걸리는 부하는 설정한 값 그대로다.
+        # CPU 시간을 한 번에 몰아 쓰지 않고 커널 스케줄 주기(100ms)에 맞춰 나눈다.
+        # 단일 스레드 루프는 도는 동안 1코어를 요구하는데 user pod 의 limit 은 200m
+        # 이라, 몰아 쓰면 그 구간 내내 throttle 된다. 평균 부하는 같은데 (0.2초 /
+        # 10초 = 20m) 알림만 뜨고 명령 중계까지 같이 밀린다. 조각으로 나누면 한
+        # 조각이 요구하는 양이 limit 아래로 내려가 throttle 없이 같은 양이 걸린다.
+        slices = max(1, int(args.cpu_period_seconds / CFS_PERIOD_SECONDS))
+        slice_cpu = args.cpu_busy_seconds / slices
+        slice_wall = args.cpu_period_seconds / slices
         i = 0
-        while running and time.monotonic() < busy_until:
-            checksum += math.sqrt(i % 1000000)
-            i += 1
+        for slice_index in range(slices):
+            if not running:
+                break
+            slice_started_cpu = time.process_time()
+            slice_started_wall = time.monotonic()
+            while running and time.process_time() - slice_started_cpu < slice_cpu:
+                checksum += math.sqrt(i % 1000000)
+                i += 1
+            rest = slice_wall - (time.monotonic() - slice_started_wall)
+            if rest > 0 and slice_index + 1 < slices:
+                time.sleep(rest)
 
         if memory:
             memory[cursor] = (memory[cursor] + 1) % 256
@@ -83,7 +107,7 @@ if __name__ == "__main__":
 """
 
 
-async def start_background_activity(config: SimulatorConfig, pool: Any) -> None:
+async def start_background_activity(config: SimulatorConfig, sessions: Any) -> None:
     if not config.background_activity.enabled:
         return
 
@@ -98,7 +122,7 @@ async def start_background_activity(config: SimulatorConfig, pool: Any) -> None:
     remaining = list(config.user_names())
     failed: list[tuple[str, str]] = []
     for attempt in range(1, config.setup.retry_attempts + 1):
-        results = await _run_for_users(config, pool, command, usernames=remaining)
+        results = await _run_for_users(config, sessions, command, usernames=remaining)
         failed = [
             (username, _result_error_summary(result))
             for username, result in results
@@ -122,12 +146,33 @@ async def start_background_activity(config: SimulatorConfig, pool: Any) -> None:
     raise RuntimeError(f"Background activity failed for {len(failed)} users: {preview}")
 
 
-async def stop_background_activity(config: SimulatorConfig, pool: Any) -> None:
+async def stop_background_activity(config: SimulatorConfig, sessions: Any) -> None:
     if not config.background_activity.enabled:
         return
 
     print("Stopping background activity...")
-    results = await _run_for_users(config, pool, build_stop_command(), return_exceptions=True)
+    # A culled user has no pod and no process. Sending the stop command would
+    # reconnect, which makes swlabssh build the pod again just to stop something
+    # that is not running - and leaves a burst of pod creations in the records
+    # right after the experiment ended.
+    remaining = [
+        username
+        for username in config.user_names()
+        if not getattr(sessions.get(username), "culled", False)
+    ]
+    culled = config.users.count - len(remaining)
+    if culled:
+        print(f"  skipping {culled} culled users: their pod and process are gone")
+    if not remaining:
+        print("Background activity stopped")
+        return
+    results = await _run_for_users(
+        config,
+        sessions,
+        build_stop_command(),
+        usernames=remaining,
+        return_exceptions=True,
+    )
     failed = []
     for username, result in results:
         if isinstance(result, BaseException):
@@ -147,7 +192,7 @@ async def stop_background_activity(config: SimulatorConfig, pool: Any) -> None:
 
 async def _run_for_users(
     config: SimulatorConfig,
-    pool: Any,
+    sessions: Any,
     command: str,
     *,
     usernames: list[str] | None = None,
@@ -158,7 +203,7 @@ async def _run_for_users(
     async def _run(username: str) -> tuple[str, Any]:
         async with sem:
             try:
-                result = await pool.get(username).run_remote(
+                result = await sessions.get(username).run_remote(
                     command,
                     timeout=BACKGROUND_COMMAND_TIMEOUT_SECONDS,
                 )

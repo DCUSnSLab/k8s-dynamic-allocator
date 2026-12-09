@@ -53,6 +53,9 @@ TIMELINE_COLUMNS = [
     "message",
 ]
 
+SAFE_LOG_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.jsonl(\.gz)?$")
+# Reads of one log file before giving up on a short copy.
+COPY_ATTEMPTS = 3
 KEY_VALUE_RE = re.compile(r"(?P<key>[A-Za-z_][A-Za-z0-9_]*)=(?P<value>\"[^\"]*\"|'[^']*'|[^\s]+)")
 EVENT_TAG_RE = re.compile(r"^\[(?P<tag>[^\]]+)\](?:\s+(?P<rest>.*))?$")
 LEVEL_PREFIX_RE = re.compile(r"^(?P<level>DEBUG|INFO|WARNING|ERROR|CRITICAL):\s*(?P<message>.*)$")
@@ -131,9 +134,11 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def run_command(args: List[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
+def run_command(
+    args: List[str], *, check: bool = True, capture: bool = False
+) -> subprocess.CompletedProcess[str]:
     print("+ " + " ".join(args))
-    return subprocess.run(args, check=check, text=True)
+    return subprocess.run(args, check=check, text=True, capture_output=capture)
 
 
 def iter_input_paths(inputs: Iterable[str]) -> List[Path]:
@@ -189,12 +194,6 @@ def parse_datetime_value(value: object) -> Optional[datetime]:
 def normalize_fractional_seconds(value: str) -> str:
     """Trim nanosecond log timestamps to Python datetime microsecond precision."""
     return re.sub(r"(\.\d{6})\d+(?=Z|[+-]\d{2}:?\d{2}$|$)", r"\1", value)
-
-
-def floor_time(dt: datetime, bucket_seconds: int) -> datetime:
-    epoch = int(dt.timestamp())
-    bucket = epoch - (epoch % bucket_seconds)
-    return datetime.fromtimestamp(bucket, timezone.utc)
 
 
 def format_time(dt: datetime) -> str:
@@ -471,7 +470,7 @@ def identify_module(labels: Dict[str, object], pod_name: str, container_name: st
 
     if app_label == "controller":
         return "controller"
-    if app_label == "warm-pod-pool":
+    if app_label == "compute-pod":
         return "compute"
     if app_label == "controller-queue-redis":
         return "redis"
@@ -743,20 +742,73 @@ def delete_reader_pod(args: argparse.Namespace, pod_name: str) -> None:
 
 
 def copy_logs(args: argparse.Namespace, pod_name: str, raw_dir: Path) -> None:
+    """Stream each log file out of the reader pod.
+
+    `kubectl cp` reads a Windows destination such as `C:\\...` as `pod:path`,
+    and a tar of files Fluent Bit is still appending to comes out corrupt, so
+    each file is read up to the size it had when listed.
+    """
     raw_dir.mkdir(parents=True, exist_ok=True)
     for pattern in ("*.jsonl", "*.jsonl.gz"):
         for existing in raw_dir.glob(pattern):
             existing.unlink()
-    run_command(
-        [
-            args.kubectl,
-            "-n",
-            args.namespace,
-            "cp",
-            f"{pod_name}:/mnt/logs/.",
-            str(raw_dir),
-        ]
-    )
+
+    exec_prefix = [args.kubectl, "-n", args.namespace, "exec", pod_name, "--"]
+    listing = run_command(
+        exec_prefix
+        + [
+            "sh",
+            "-c",
+            'cd /mnt/logs && for f in *.jsonl *.jsonl.gz; do [ -f "$f" ] && stat -c "%s %n" "$f"; done; true',
+        ],
+        capture=True,
+    ).stdout
+    for line in listing.splitlines():
+        size_text, _, name = line.strip().partition(" ")
+        # Only flat JSONL names; anything else is not a log file we wrote.
+        if not size_text.isdigit() or not SAFE_LOG_NAME_RE.match(name):
+            continue
+        target = raw_dir / name
+        command = exec_prefix + ["head", "-c", size_text, f"/mnt/logs/{name}"]
+        print("+ " + " ".join(command))
+        # kubectl exec can end a long stream early and still exit 0. The cut
+        # line is then dropped below and the file looks whole, so a run would
+        # silently lose its last minutes. Compare against the listed size.
+        expected = int(size_text)
+        for attempt in range(1, COPY_ATTEMPTS + 1):
+            with target.open("wb") as handle:
+                subprocess.run(command, check=True, stdout=handle)
+            received = target.stat().st_size
+            if received == expected:
+                break
+            print(f"short read for {name}: {received} of {expected} bytes (attempt {attempt}/{COPY_ATTEMPTS})")
+        else:
+            raise SystemExit(
+                f"{name}: received {received} of {expected} bytes after {COPY_ATTEMPTS} attempts. "
+                "Clear old logs before a run (reset_server.py --clear-logs) so the files stay small."
+            )
+        if name.endswith(".jsonl"):
+            drop_partial_last_line(target)
+
+
+def drop_partial_last_line(path: Path) -> None:
+    """Cut a line Fluent Bit was still writing when the file was read."""
+    with path.open("rb+") as handle:
+        handle.seek(0, os.SEEK_END)
+        size = handle.tell()
+        if size == 0:
+            return
+        position = size
+        while position > 0:
+            step = min(65536, position)
+            position -= step
+            handle.seek(position)
+            chunk = handle.read(step)
+            newline = chunk.rfind(b"\n")
+            if newline != -1:
+                handle.truncate(position + newline + 1)
+                return
+        handle.truncate(0)
 
 
 def list_log_files(raw_dir: Path) -> List[Path]:
