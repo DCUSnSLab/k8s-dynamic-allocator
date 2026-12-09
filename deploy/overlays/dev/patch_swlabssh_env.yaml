@@ -16,6 +16,6 @@ spec:
             # 그대로 쓰므로 이 값은 새로 만드는 PVC 에만 적용된다.
             - name: USER_POD_STORAGE_CLASS
               value: kda-nfs
-            # NFS 는 크기 제한이 없어 이름뿐이다.
+            # NFS 서버(kda-nfs-quota)가 이 요청 크기를 사용자 폴더의 한도로 건다.
             - name: KDA_USER_PVC_SIZE
               value: 10Gi
