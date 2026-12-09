@@ -132,7 +132,7 @@ require_can_i patch clusterrolebindings.rbac.authorization.k8s.io ""
 
 verify_existing_pvc_storage_class controller-queue-redis-data
 verify_existing_pvc_storage_class logs-pvc
-verify_existing_pvc_storage_class kda-nfs-data
+verify_existing_pvc_storage_class kda-nfs-xfs
 
 test -f "${kustomization}"
 cp "${kustomization}" "${kustomization_backup}"

@@ -4,13 +4,18 @@
 # 같은 사용자 폴더(/exports/네임스페이스/PVC 이름)를 쓴다. 그래서 원격 작업의 파일 읽기
 # 쓰기가 사용자 파드를 거치지 않는다. 서버 데이터는 Longhorn 볼륨에 둔다.
 #
+# 데이터 볼륨은 블록 장치로 받아 서버가 XFS 로 만들고 폴더별 한도를 켜서 붙인다. 서버 안의
+# kda-nfs-quota 가 사용자 폴더마다 그 PVC 의 요청 크기로 한도를 건다(그래서 PVC 를 읽는 권한이
+# 필요하다). XFS 는 root(sudo) 쓰기도 한도에서 막는다. 옛 파일 시스템 볼륨(kda-nfs-data, ext4)은
+# 볼륨 방식을 바꿀 수 없어 새 이름으로 만든다. 옛 것은 손으로 지운다.
+#
 # 서버는 실험 파드가 뜨는 노드 밖에 둔다. 모든 파드가 서버와 같은 거리여서 작은 파일 작업
 # 시간이 배치에 따라 갈리지 않고, 커널 nfsd 의 CPU 와 트래픽이 측정 노드에 섞이지 않는다.
 # 노드는 우리 라벨 k8s-dynamic-allocator/nfs-server=true 로 고른다(운영 라벨은 건드리지 않음).
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: kda-nfs-data
+  name: kda-nfs-xfs
   namespace: swlabpods
   labels:
     app: kda-nfs
@@ -18,10 +23,51 @@ metadata:
 spec:
   accessModes:
   - ReadWriteOnce
+  volumeMode: Block
   storageClassName: normal-r3
   resources:
     requests:
       storage: 1Ti
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kda-nfs
+  namespace: swlabpods
+  labels:
+    app: kda-nfs
+    k8s-dynamic-allocator/deploy-stage: bootstrap
+---
+# 폴더별 한도를 PVC 요청 크기로 걸기 위해 사용자 PVC 를 읽기만 한다.
+kind: Role
+apiVersion: rbac.authorization.k8s.io/v1
+metadata:
+  name: kda-nfs-pvc-reader
+  namespace: swlabpods
+  labels:
+    app: kda-nfs
+    k8s-dynamic-allocator/deploy-stage: bootstrap
+rules:
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get", "list"]
+---
+kind: RoleBinding
+apiVersion: rbac.authorization.k8s.io/v1
+metadata:
+  name: kda-nfs-pvc-reader
+  namespace: swlabpods
+  labels:
+    app: kda-nfs
+    k8s-dynamic-allocator/deploy-stage: bootstrap
+subjects:
+  - kind: ServiceAccount
+    name: kda-nfs
+    namespace: swlabpods
+roleRef:
+  kind: Role
+  name: kda-nfs-pvc-reader
+  apiGroup: rbac.authorization.k8s.io
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -44,6 +90,7 @@ spec:
       labels:
         app: kda-nfs
     spec:
+      serviceAccountName: kda-nfs
       nodeSelector:
         k8s-dynamic-allocator/nfs-server: "true"
       terminationGracePeriodSeconds: 30
@@ -55,6 +102,9 @@ spec:
         # 시작값. 시험 run 에서 /proc/net/rpc/nfsd 의 th 줄(스레드가 모두 바빴던 횟수)을 보고 정한다.
         - name: NFSD_THREADS
           value: "32"
+        # 아래 volumeDevices 의 devicePath 와 같아야 한다.
+        - name: NFS_DATA_DEVICE
+          value: /dev/kda-nfs-data
         ports:
         - containerPort: 2049
           name: nfs
@@ -70,31 +120,30 @@ spec:
           initialDelaySeconds: 10
           periodSeconds: 10
           failureThreshold: 6
-        # 커널 nfsd 를 띄우고 nfsd 파일 시스템을 붙이려면 privileged 가 필요하다.
+        # 커널 nfsd 를 띄우고 nfsd 파일 시스템과 데이터 디스크를 붙이려면 privileged 가 필요하다.
         securityContext:
           privileged: true
         # nfsd 는 커널 스레드라 CPU 와 페이지 캐시가 이 파드 한도에 잡히지 않는다.
-        # 아래 값은 시작 스크립트와 mountd 몫이다.
+        # 아래 값은 시작 스크립트, mountd, kda-nfs-quota 몫이다.
         resources:
           requests:
             cpu: 250m
             memory: 256Mi
           limits:
             memory: 1Gi
+        # 데이터 디스크는 시작 스크립트가 /srv/kda-nfs 에 붙이고 exports, nfs-state 를
+        # /exports, /var/lib/nfs 로 다시 붙인다.
+        volumeDevices:
+        - name: data
+          devicePath: /dev/kda-nfs-data
         volumeMounts:
-        - name: data
-          mountPath: /exports
-          subPath: exports
-        - name: data
-          mountPath: /var/lib/nfs
-          subPath: nfs-state
         - name: host-modules
           mountPath: /lib/modules
           readOnly: true
       volumes:
       - name: data
         persistentVolumeClaim:
-          claimName: kda-nfs-data
+          claimName: kda-nfs-xfs
       - name: host-modules
         hostPath:
           path: /lib/modules
