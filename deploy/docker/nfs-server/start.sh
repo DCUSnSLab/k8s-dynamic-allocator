@@ -2,7 +2,11 @@
 # 커널 nfsd 로 EXPORT_ROOT 를 NFSv4 로만 내보낸다.
 #
 # 사용자 폴더(EXPORT_ROOT/네임스페이스/PVC 이름)는 csi-driver-nfs 가 PVC 를 만들 때 만든다.
-# 여기서는 내보내기와 nfsd, mountd 만 띄운다.
+# 여기서는 데이터 디스크를 붙이고, 폴더별 한도 관리(kda-nfs-quota)와 nfsd, mountd 를 띄운다.
+#
+# 데이터 디스크는 블록 장치로 받아 여기서 XFS 로 만들고 폴더별 한도(prjquota)를 켜서 붙인다.
+# XFS 의 폴더별 한도는 root(sudo) 쓰기도 막는다(ext4 는 root 가 한도를 넘는다). 한도 기능은 처음
+# 붙일 때만 켤 수 있어 쿠버네티스가 붙여 주는 파일 시스템 볼륨 대신 블록 장치를 쓴다.
 set -eu
 
 EXPORT_ROOT="${NFS_EXPORT_ROOT:-/exports}"
@@ -11,6 +15,8 @@ THREADS="${NFSD_THREADS:-8}"
 # root 로 쓴다. async: sync 면 작은 파일 만들기가 파일마다 디스크 기록을 기다린다.
 EXPORT_OPTIONS="${NFS_EXPORT_OPTIONS:-rw,fsid=0,async,no_subtree_check,no_root_squash,insecure}"
 STATE_DIR=/var/lib/nfs
+DATA_DEVICE="${NFS_DATA_DEVICE:-/dev/kda-nfs-data}"
+DATA_MOUNT="${NFS_DATA_MOUNT:-/srv/kda-nfs}"
 
 log() {
     echo "[kda-nfs] $*"
@@ -29,6 +35,39 @@ if ! mountpoint -q /proc/fs/nfsd; then
     mount -t nfsd nfsd /proc/fs/nfsd
 fi
 
+# 데이터 디스크: 아무 것도 없을 때만 XFS 로 만든다. 다른 파일 시스템이나 알 수 없는 내용이 있으면
+# 지우지 않고 멈춘다.
+if [ ! -b "${DATA_DEVICE}" ]; then
+    log "data device ${DATA_DEVICE} is not a block device"
+    exit 1
+fi
+set +e
+data_fs=$(blkid -p -s TYPE -o value "${DATA_DEVICE}")
+probe_status=$?
+set -e
+if [ "${probe_status}" -eq 2 ]; then
+    log "formatting empty ${DATA_DEVICE} as xfs"
+    mkfs.xfs -q -L kda-nfs "${DATA_DEVICE}"
+    data_fs=xfs
+elif [ "${probe_status}" -ne 0 ]; then
+    log "cannot probe ${DATA_DEVICE} (blkid exit ${probe_status}), refusing to format"
+    exit 1
+fi
+if [ "${data_fs}" != xfs ]; then
+    log "${DATA_DEVICE} holds '${data_fs}', expected xfs, refusing to format"
+    exit 1
+fi
+mkdir -p "${DATA_MOUNT}"
+mount -o prjquota "${DATA_DEVICE}" "${DATA_MOUNT}"
+if ! xfs_quota -x -c "state -p" "${DATA_MOUNT}" | grep -q "Enforcement: ON"; then
+    log "project quota enforcement is off on ${DATA_MOUNT}"
+    exit 1
+fi
+mkdir -p "${DATA_MOUNT}/exports" "${DATA_MOUNT}/nfs-state" "${EXPORT_ROOT}" "${STATE_DIR}"
+mount --bind "${DATA_MOUNT}/exports" "${EXPORT_ROOT}"
+mount --bind "${DATA_MOUNT}/nfs-state" "${STATE_DIR}"
+log "data disk ${DATA_DEVICE} mounted on ${DATA_MOUNT} (xfs, prjquota)"
+
 # 상태 폴더는 데이터 볼륨에 두어 서버 파드가 다시 떠도 NFSv4 클라이언트 기록(v4recovery)이
 # 남게 한다. 그래야 재시작 뒤 클라이언트가 열린 파일을 되찾을 수 있다.
 mkdir -p "${STATE_DIR}/v4recovery" "${STATE_DIR}/rpc_pipefs"
@@ -42,20 +81,29 @@ if [ -n "${NFSD_GRACE_SECONDS:-}" ]; then
     echo "${NFSD_GRACE_SECONDS}" > /proc/fs/nfsd/nfsv4gracetime
 fi
 
-mkdir -p "${EXPORT_ROOT}"
 echo "${EXPORT_ROOT} *(${EXPORT_OPTIONS})" > /etc/exports
 exportfs -ra
 exportfs -v
 
 MOUNTD_PID=""
+QUOTA_PID=""
+
+release_data() {
+    # nfsd 를 멈추고 내보내기를 비운 뒤 풀어야 블록 장치가 비어 다음 파드가 붙일 수 있다.
+    umount "${EXPORT_ROOT}" "${STATE_DIR}" "${DATA_MOUNT}" 2>/dev/null || true
+}
 
 stop() {
     log "stopping"
     rpc.nfsd 0 || true
     exportfs -ua || true
-    if [ -n "${MOUNTD_PID}" ]; then
-        kill "${MOUNTD_PID}" 2>/dev/null || true
-    fi
+    exportfs -f || true
+    for pid in "${MOUNTD_PID}" "${QUOTA_PID}"; do
+        if [ -n "${pid}" ]; then
+            kill "${pid}" 2>/dev/null || true
+        fi
+    done
+    release_data
     exit 0
 }
 trap stop TERM INT
@@ -64,6 +112,21 @@ trap stop TERM INT
 rpc.nfsd -N 2 -N 3 "${THREADS}"
 log "nfsd started: threads=${THREADS} export=${EXPORT_ROOT} options=${EXPORT_OPTIONS}"
 cat /proc/fs/nfsd/versions || true
+
+# 사용자 폴더마다 PVC 크기로 폴더별 한도를 건다. 멈추면 다시 띄운다.
+(
+    child=""
+    # 멈출 때 자식도 함께 내린다. 남아 있으면 데이터 디스크를 붙잡아 풀리지 않는다.
+    trap 'if [ -n "${child}" ]; then kill "${child}" 2>/dev/null; fi; exit 0' TERM
+    while :; do
+        kda-nfs-quota &
+        child=$!
+        wait "${child}" || true
+        log "kda-nfs-quota exited, restarting in 5s"
+        sleep 5
+    done
+) &
+QUOTA_PID=$!
 
 # mountd 는 v4 에서도 커널의 내보내기 확인 요청에 답한다. 전면 실행을 뒤에 두고 기다린다.
 rpc.mountd -N 2 -N 3 -F &
@@ -75,4 +138,9 @@ while kill -0 "${MOUNTD_PID}" 2>/dev/null; do
 done
 log "mountd exited"
 rpc.nfsd 0 || true
+exportfs -ua || true
+if [ -n "${QUOTA_PID}" ]; then
+    kill "${QUOTA_PID}" 2>/dev/null || true
+fi
+release_data
 exit 1
