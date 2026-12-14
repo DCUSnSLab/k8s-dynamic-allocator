@@ -4,7 +4,7 @@
 # 1. csi-driver-nfs(provisioner nfs.csi.k8s.io)를 kube-system 에 설치한다. 노드 DaemonSet 은 사용자
 #    파드가 뜨는 노드(k8s-dynamic-allocator/userpod=true)에만, 컨트롤러는 k8s-dynamic-allocator/workload=true
 #    노드에 둔다. 설치한 판은 이 저장소 밖 기록에 남긴다.
-# 2. NFS 서버 노드에 우리 라벨을 붙인다: kubectl label node <노드> k8s-dynamic-allocator/nfs-server=true
+# 2. NFS 서버 노드는 서버 데이터 PVC 의 저장소 종류(openebs-hostpath-d4)가 d4 로 정한다. 라벨은 붙이지 않는다.
 # 3. kda-test 에 deploy/base/nfs-server.yaml 이 배포되어 서버가 Ready 인지 본다.
 # 4. kubectl apply -f deploy/cluster/kda-nfs-storageclass.yaml
 #
