@@ -4,8 +4,10 @@ set -eu
 
 namespace="${DEPLOY_NAMESPACE}"
 storage_class="${DEPLOY_STORAGE_CLASS}"
-# 사용자 PVC 의 StorageClass(NFS 서버 폴더). 위 값은 Redis, 로그, NFS 서버 데이터 PVC 용이다.
+# 사용자 PVC 의 StorageClass(NFS 서버 폴더). 위 값은 Redis, 로그 PVC 용이다.
 user_storage_class="${DEPLOY_USER_STORAGE_CLASS:-${DEPLOY_STORAGE_CLASS}}"
+# NFS 서버 데이터 PVC 의 StorageClass(d4 로컬 디스크). deploy/base/nfs-server.yaml 과 같아야 한다.
+nfs_storage_class="${DEPLOY_NFS_STORAGE_CLASS:-openebs-hostpath-d4}"
 overlay="${DEPLOY_OVERLAY}"
 stage_label="${DEPLOY_STAGE_LABEL}"
 buffer_reserve="${BUFFER_RESERVE}"
@@ -74,11 +76,12 @@ require_can_i() {
 
 verify_existing_pvc_storage_class() {
     pvc="$1"
+    expected_class="${2:-${storage_class}}"
     existing_class=$(kubectl get pvc "${pvc}" -n "${namespace}" \
         --ignore-not-found \
         -o jsonpath='{.spec.storageClassName}')
-    if [ -n "${existing_class}" ] && [ "${existing_class}" != "${storage_class}" ]; then
-        echo "[PreflightFailed] pvc/${pvc} uses storageClass=${existing_class}, expected=${storage_class}"
+    if [ -n "${existing_class}" ] && [ "${existing_class}" != "${expected_class}" ]; then
+        echo "[PreflightFailed] pvc/${pvc} uses storageClass=${existing_class}, expected=${expected_class}"
         exit 1
     fi
 }
@@ -97,6 +100,7 @@ echo '[Preflight] Verify cluster prerequisites'
 kubectl get namespace "${namespace}" >/dev/null
 kubectl get storageclass "${storage_class}" >/dev/null
 kubectl get storageclass "${user_storage_class}" >/dev/null
+kubectl get storageclass "${nfs_storage_class}" >/dev/null
 kubectl get secret compute-ssh-key -n "${namespace}" >/dev/null
 kubectl get configmap compute-public-key -n "${namespace}" >/dev/null
 
@@ -132,7 +136,7 @@ require_can_i patch clusterrolebindings.rbac.authorization.k8s.io ""
 
 verify_existing_pvc_storage_class controller-queue-redis-data
 verify_existing_pvc_storage_class logs-pvc
-verify_existing_pvc_storage_class kda-nfs-xfs
+verify_existing_pvc_storage_class kda-nfs-d4 "${nfs_storage_class}"
 
 test -f "${kustomization}"
 cp "${kustomization}" "${kustomization_backup}"
