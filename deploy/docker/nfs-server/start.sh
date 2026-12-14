@@ -10,6 +10,13 @@
 # 노드 로컬 디스크(폴더)를 받으면 그 안의 큰 파일 하나를 loop 장치로 붙여 블록 장치로 쓴다(NFS_DATA_IMAGE).
 set -eu
 
+# 열린 파일 수 한도가 아주 크면(d4 컨테이너 기본값 약 10억, d3 는 1,024) rpc.mountd(libtirpc)가 그 수만큼
+# 연결 표를 잡아 시작하자마자 메모리 한도를 넘는다(12/14 d4 에서 OOMKilled). 65536 이면 mountd 가 약 6MB 다.
+nofile=$(ulimit -n)
+if [ "${nofile}" = unlimited ] || [ "${nofile}" -gt 65536 ]; then
+    ulimit -n 65536
+fi
+
 EXPORT_ROOT="${NFS_EXPORT_ROOT:-/exports}"
 THREADS="${NFSD_THREADS:-8}"
 # no_root_squash: 사용자 파드 init 이 root 로 cp -a(소유자 유지)하고, sudo, apt, 연산 쪽 sudo 가
