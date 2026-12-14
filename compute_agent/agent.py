@@ -314,6 +314,8 @@ async def unmount(request: Optional[ReleaseRequest] = None):
         })
 
     await session_handler.terminate_all_sessions()
+    # 컨트롤러는 응답을 받으면 바로 파드를 지운다. 그 전에 세션들의 NFS 떼기가 끝나야 한다.
+    await session_handler.wait_session_unmounts()
 
     try:
         workspace_connector.detach_user_pod()
@@ -392,6 +394,8 @@ async def _run_scrub() -> JSONResponse:
             SCRUB_TIMEOUT_SECONDS,
         )
         await _wait_for_sessions_closed(SCRUB_SESSION_GRACE_SECONDS)
+        # 끝난 세션의 NFS 떼기(세션 처리 끝부분)가 마칠 때까지 기다린 뒤 다음 사용자에게 넘긴다.
+        await session_handler.wait_session_unmounts()
         ipc_cleared = await loop.run_in_executor(None, workspace_connector.clear_session_leftovers)
         workspace_connector.detach_user_pod()
         await session_handler.suppress_fallback_release()

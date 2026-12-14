@@ -21,7 +21,7 @@ import time
 from datetime import datetime
 from typing import Dict, List, Optional
 
-from workspace_connector import WorkspaceConnector
+from workspace_connector import WorkspaceConnector, session_umount_budget_seconds
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +80,8 @@ class SessionHandler:
         self._user_pod = ""
         self._ticket_id = ""
         self._mount_context_lock = threading.Lock()
+        # NFS 방식: 세션마다 붙잡은 mount namespace(세션 번호 -> 파일 번호, 떼기 끝 신호). 세션이 끝나면 직접 떼고 지운다.
+        self._held_namespaces: Dict[int, Dict] = {}
 
     async def start(self) -> None:
         """TCP 서버 시작"""
@@ -418,6 +420,15 @@ class SessionHandler:
             connect_to_ready_ms = int((ready_at - connection_started) * 1000)
             os.close(slave_fd)
 
+            # 세션이 끝나도 마운트가 커널 뒤 정리로 넘어가지 않게 namespace 를 붙잡는다(NFS 방식만).
+            try:
+                ns_fd = WorkspaceConnector.hold_session_namespace(process.pid)
+            except Exception as exc:
+                ns_fd = None
+                logger.warning("[Warning] operation=hold_mount_namespace reason=%r", str(exc))
+            if ns_fd is not None:
+                self._held_namespaces[session_id] = {"fd": ns_fd, "done": asyncio.Event()}
+
             # 세션 추적 등록
             self._active_sessions[session_id] = {
                 "process": process,
@@ -468,10 +479,58 @@ class SessionHandler:
             session_ms = int((time.perf_counter() - session_started_at) * 1000)
             logger.info("[ConnectionClosed] session_ms=%s", max(0, session_ms))
 
+            # 결과를 보낸 뒤(사용자가 보는 시간에 안 들어감), 반납 전에 이 세션의 NFS 를 뗀다.
+            await self._release_session_namespace(session_id)
+
             # 활성 세션이 없으면 Controller에 자원 해제 요청
             # 위 await 사이에 다음 배정이 시작됐으면, 그 배정을 반납시키지 않도록 건너뛴다
             if self._is_current_mount_context(mount_context):
                 await self._notify_release_if_idle()
+
+    async def _release_session_namespace(self, session_id: int) -> None:
+        held = self._held_namespaces.get(session_id)
+        if not held:
+            return
+        started = time.perf_counter()
+        try:
+            loop = asyncio.get_running_loop()
+            result = await loop.run_in_executor(None, WorkspaceConnector.release_session_namespace, held["fd"])
+            unmount_ms = int((time.perf_counter() - started) * 1000)
+            if result["status"] == "ok":
+                logger.info(
+                    "[SessionUnmounted] status=ok unmount_ms=%s killed=%s", unmount_ms, result["killed"]
+                )
+            else:
+                logger.warning(
+                    "[Warning] operation=session_unmount status=%s unmount_ms=%s killed=%s",
+                    result["status"],
+                    unmount_ms,
+                    result["killed"],
+                )
+        except Exception as exc:
+            logger.warning("[Warning] operation=session_unmount reason=%r", str(exc))
+        finally:
+            self._held_namespaces.pop(session_id, None)
+            held["done"].set()
+
+    async def wait_session_unmounts(self) -> None:
+        """붙잡은 세션 namespace 가 모두 떼어질 때까지 기다린다(반납 경로에서 파드를 지우기 전).
+
+        세션 처리 끝부분이 떼기를 하므로, 아직 그 차례가 오지 않은 세션까지 포함해 기다린다.
+        모든 단계가 시간을 다 쓰는 경우보다 조금 길게 기다리고, 넘기면 경고를 남기고 넘어간다.
+        """
+        pending = [held["done"] for held in list(self._held_namespaces.values())]
+        if not pending:
+            return
+        budget = session_umount_budget_seconds() + 3.0
+        try:
+            await asyncio.wait_for(asyncio.gather(*(event.wait() for event in pending)), budget)
+        except asyncio.TimeoutError:
+            logger.warning(
+                "[Warning] operation=wait_session_unmount pending=%s budget_s=%.1f",
+                len(self._held_namespaces),
+                budget,
+            )
 
     async def _notify_release_if_idle(self):
         """Tell the controller the pod is free, once the last session is gone.

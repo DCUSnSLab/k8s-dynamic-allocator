@@ -71,6 +71,24 @@ SESSION_TMP_PATH = "/var/lib/kda-session-tmp"
 CHROOT_TMPFS_OPTIONS = b"size=64m,mode=755"
 DEFAULT_NFS_MOUNT_OPTIONS = "vers=4.1,hard,proto=tcp"
 
+# 세션 끝 NFS 떼기. 세션 프로세스가 끝나면 커널이 그 mount namespace 를 뒤에서 정리하는데, 정리가 끝나기 전에
+# 연산 파드가 지워져 파드 네트워크가 없어지면 NFS 정리 요청(hard 마운트)이 영원히 재시도하며 노드 전체 sync 를
+# 막는다(12/09 n1, 재부팅으로만 풀림). 그래서 세션 시작 때 namespace 를 붙잡아 두고, 세션이 끝나면 반납 전에
+# 파드 네트워크가 살아 있는 동안 직접 뗀다. 단계마다 이 시간(초)을 넘기면 다음 단계(강제, 지연)로 넘어간다.
+DEFAULT_SESSION_UMOUNT_TIMEOUT_SECONDS = 2.0
+# 단계: 남은 프로세스 끝내기, 보통 떼기, 강제 떼기(진행 중 요청 중단), 지연 떼기(연결만 끊음)
+SESSION_UMOUNT_STEPS = 4
+
+
+def session_umount_timeout_seconds() -> float:
+    value = os.getenv("KDA_SESSION_UMOUNT_TIMEOUT_SECONDS")
+    return float(value) if value else DEFAULT_SESSION_UMOUNT_TIMEOUT_SECONDS
+
+
+def session_umount_budget_seconds() -> float:
+    """세션 하나를 떼는 데 걸릴 수 있는 최대 시간(모든 단계가 시간을 다 쓴 경우)."""
+    return session_umount_timeout_seconds() * SESSION_UMOUNT_STEPS + 1.0
+
 
 def workspace_mount_mode() -> str:
     mode = (os.getenv("KDA_WORKSPACE_MOUNT") or WORKSPACE_MOUNT_SSHFS).strip().lower()
@@ -162,8 +180,9 @@ class WorkspaceConnector:
     def detach_user_pod(self) -> None:
         """배정 기록을 지운다.
 
-        마운트는 세션마다 만든 mount namespace 안에 있어 프로세스가 끝나면
-        커널이 정리하므로, 따로 해제할 대상이 없다.
+        마운트는 세션마다 만든 mount namespace 안에 있다. NFS 방식은 세션이 끝날 때
+        세션 처리기가 release_session_namespace 로 직접 떼고, SSHFS 방식은 프로세스가
+        끝나면 커널이 정리한다. 그래서 여기서 해제할 대상은 없다.
         """
         self.user_pod_ip = None
 
@@ -377,6 +396,102 @@ class WorkspaceConnector:
             "sysv_ipc_empty": self._sysv_ipc_empty(proc_root),
             "dev_unchanged": self._dev_unchanged(),
         }
+    def hold_session_namespace(pid: int) -> Optional[int]:
+        """세션 프로세스의 mount namespace 를 붙잡는다(NFS 방식만). 붙잡은 파일 번호를 돌려준다.
+
+        이 파일이 열려 있는 동안은 세션 프로세스가 끝나도 namespace 와 그 안의 마운트가
+        남는다. 그래서 커널이 뒤에서 정리하지 않고, release_session_namespace 가 뗀다.
+        """
+        if workspace_mount_mode() != WORKSPACE_MOUNT_NFS:
+            return None
+        return os.open(f"/proc/{pid}/ns/mnt", os.O_RDONLY)
+
+    @staticmethod
+    def release_session_namespace(ns_fd: int) -> dict:
+        """붙잡은 세션 namespace 의 마운트를 모두 떼고 파일을 닫는다(막히는 호출, 스레드에서 부른다).
+
+        1. 그 namespace 에 남은 프로세스(세션 뒤에 남은 백그라운드 등)를 끝낸다. 남아 있으면 뗄 수 없다.
+        2. 보통 떼기: chroot 아래 전부(NFS bind, proc, tmp 등)와 NFS 마운트. 위임이 꺼져 있고 열린 파일이
+           없으면 서버와 몇 번 주고받고 끝난다.
+        3. 시간 안에 안 끝나거나 NFS 가 남으면 강제 떼기(umount -f, 진행 중인 NFS 요청을 실패로 끝낸다).
+        4. 그래도 남으면 지연 떼기(umount -l). 연결만 끊고 정리는 커널이 뒤에서 하므로 위험이 남는다(경고 로그).
+        """
+        timeout = session_umount_timeout_seconds()
+        result = {"status": "ok", "killed": 0}
+        try:
+            result["killed"] = WorkspaceConnector._kill_namespace_processes(ns_fd, timeout)
+            chroot = WorkspaceConnector.CHROOT_PATH
+            no_nfs_left = '! grep -q " nfs4 " /proc/self/mounts'
+            steps = [
+                ("ok", f"umount -R {chroot} 2>/dev/null; umount -a -t nfs4; {no_nfs_left}"),
+                ("forced", f"umount -a -f -t nfs4; umount -R {chroot} 2>/dev/null; {no_nfs_left}"),
+                ("lazy", f"umount -R -l {chroot} 2>/dev/null; umount -a -l -t nfs4; {no_nfs_left}"),
+            ]
+            for status, script in steps:
+                if WorkspaceConnector._run_in_namespace(ns_fd, script, timeout):
+                    result["status"] = status
+                    break
+            else:
+                result["status"] = "failed"
+        finally:
+            os.close(ns_fd)
+        return result
+
+    @staticmethod
+    def _kill_namespace_processes(ns_fd: int, timeout: float) -> int:
+        """붙잡은 namespace 안에 남은 프로세스를 SIGKILL 로 끝내고, 시간 안에서 사라질 때까지 기다린다."""
+        target = os.fstat(ns_fd)
+
+        def members() -> list:
+            pids = []
+            for name in os.listdir("/proc"):
+                if not name.isdigit():
+                    continue
+                try:
+                    st = os.stat(f"/proc/{name}/ns/mnt")
+                except OSError:
+                    continue
+                if (st.st_dev, st.st_ino) == (target.st_dev, target.st_ino):
+                    pids.append(int(name))
+            return pids
+
+        pids = members()
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        deadline = time.monotonic() + timeout
+        while pids and members() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return len(pids)
+
+    @staticmethod
+    def _run_in_namespace(ns_fd: int, script: str, timeout: float) -> bool:
+        """붙잡은 namespace 안에서 sh 스크립트를 돌린다. 시간 안에 종료 코드 0 이면 True.
+
+        시간을 넘기면 프로세스 묶음째 SIGKILL 한다(NFS 대기는 SIGKILL 로 풀린다). 그래도 안 끝나면
+        기다리지 않고 넘어간다.
+        """
+        proc = subprocess.Popen(
+            ["nsenter", f"--mount=/proc/self/fd/{ns_fd}", "sh", "-c", script],
+            pass_fds=(ns_fd,),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        try:
+            return proc.wait(timeout=timeout) == 0
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+            return False
 
     @staticmethod
     def _create_mount_namespace(libc: Any) -> None:

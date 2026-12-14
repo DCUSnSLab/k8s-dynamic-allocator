@@ -81,6 +81,20 @@ if [ -n "${NFSD_GRACE_SECONDS:-}" ]; then
     echo "${NFSD_GRACE_SECONDS}" > /proc/fs/nfsd/nfsv4gracetime
 fi
 
+# 위임(delegation)을 끈다. 위임을 든 클라이언트는 파일 시스템을 정리할 때 서버에 위임을 돌려줘야 하는데, 그 전에
+# 클라이언트 연산 파드가 지워지면 돌려줄 길이 없어 클라이언트 노드 전체 sync 가 멈췄다(12/09 n1, 재부팅으로만 풀림).
+# 또 같은 파일을 다른 클라이언트가 열면 위임 회수를 기다려 작업 시간이 흔들렸다. 커널 nfsd 는 위임을 커널 파일
+# lease 로 주고 끄는 스위치는 fs.leases-enable 하나다. 이 값은 컨테이너별로 나뉘지 않는 노드 전체 설정이라
+# 노드의 다른 lease 사용자(Samba 등)에도 적용된다(12/09 d3 확인: lease 를 쓰는 것은 이 nfsd 뿐). 노드가
+# 재부팅되면 1 로 돌아가므로 nfsd 를 띄우기 전에 매번 건다. 걸지 못하면 위임이 켜진 채 뜨지 않게 멈춘다.
+LEASES=/proc/sys/fs/leases-enable
+leases_before=$(cat "${LEASES}")
+if ! echo 0 > "${LEASES}"; then
+    log "cannot set fs.leases-enable to 0 (was ${leases_before}), refusing to start with delegations on"
+    exit 1
+fi
+log "fs.leases-enable ${leases_before} -> $(cat "${LEASES}") (NFSv4 delegations off)"
+
 echo "${EXPORT_ROOT} *(${EXPORT_OPTIONS})" > /etc/exports
 exportfs -ra
 exportfs -v
