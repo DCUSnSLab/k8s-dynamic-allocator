@@ -257,6 +257,8 @@ async def unmount():
         })
 
     await session_handler.terminate_all_sessions()
+    # 컨트롤러는 응답을 받으면 바로 파드를 지운다. 그 전에 세션들의 NFS 떼기가 끝나야 한다.
+    await session_handler.wait_session_unmounts()
 
     try:
         workspace_connector.detach_user_pod()
