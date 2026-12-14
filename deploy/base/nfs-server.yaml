@@ -27,7 +27,7 @@ spec:
   storageClassName: normal-r3
   resources:
     requests:
-      storage: 1Ti
+      storage: 2Ti
 ---
 apiVersion: v1
 kind: ServiceAccount
