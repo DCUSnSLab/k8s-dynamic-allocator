@@ -7,6 +7,7 @@
 # 데이터 디스크는 블록 장치로 받아 여기서 XFS 로 만들고 폴더별 한도(prjquota)를 켜서 붙인다.
 # XFS 의 폴더별 한도는 root(sudo) 쓰기도 막는다(ext4 는 root 가 한도를 넘는다). 한도 기능은 처음
 # 붙일 때만 켤 수 있어 쿠버네티스가 붙여 주는 파일 시스템 볼륨 대신 블록 장치를 쓴다.
+# 노드 로컬 디스크(폴더)를 받으면 그 안의 큰 파일 하나를 loop 장치로 붙여 블록 장치로 쓴다(NFS_DATA_IMAGE).
 set -eu
 
 EXPORT_ROOT="${NFS_EXPORT_ROOT:-/exports}"
@@ -17,9 +18,51 @@ EXPORT_OPTIONS="${NFS_EXPORT_OPTIONS:-rw,fsid=0,async,no_subtree_check,no_root_s
 STATE_DIR=/var/lib/nfs
 DATA_DEVICE="${NFS_DATA_DEVICE:-/dev/kda-nfs-data}"
 DATA_MOUNT="${NFS_DATA_MOUNT:-/srv/kda-nfs}"
+DATA_IMAGE="${NFS_DATA_IMAGE:-}"
+DATA_IMAGE_SIZE="${NFS_DATA_IMAGE_SIZE:-}"
+LOOP_DEVICE=""
 
 log() {
     echo "[kda-nfs] $*"
+}
+
+# 로컬 디스크 방식: 노드 파일 시스템은 폴더별 한도를 켜고 붙어 있지 않아(d4 /data 는 noquota) 한도를 걸
+# 수 없다. 그래서 그 위의 큰 파일 하나에 우리 XFS 를 만든다. 파일은 sparse 라 쓴 만큼만 자리를 차지한다.
+# direct-io 로 붙여 같은 데이터가 노드 메모리 캐시에 두 번(파일, XFS) 올라가지 않게 한다.
+attach_image() {
+    if [ ! -e "${DATA_IMAGE}" ]; then
+        if [ -z "${DATA_IMAGE_SIZE}" ]; then
+            log "data image ${DATA_IMAGE} is missing and NFS_DATA_IMAGE_SIZE is not set"
+            exit 1
+        fi
+        truncate -s "${DATA_IMAGE_SIZE}" "${DATA_IMAGE}"
+        log "created sparse data image ${DATA_IMAGE} (${DATA_IMAGE_SIZE})"
+    elif [ -n "${DATA_IMAGE_SIZE}" ]; then
+        # 크기를 키웠으면 파일만 늘린다(줄이지 않는다). 파일 시스템은 붙인 뒤 xfs_growfs 로 늘린다.
+        truncate -s ">${DATA_IMAGE_SIZE}" "${DATA_IMAGE}"
+    fi
+    # 서버가 비정상으로 끝나면 loop 장치가 노드에 남는다. 같은 파일(inode 와 장치 번호)에 붙은 것이 있으면 다시 쓴다.
+    image_ino=$(stat -c %i "${DATA_IMAGE}")
+    image_dev=$((0x$(stat -c %D "${DATA_IMAGE}")))
+    image_majmin="$(( (image_dev >> 8) & 0xfff )):$(( (image_dev & 0xff) | ((image_dev >> 12) & 0xfff00) ))"
+    LOOP_DEVICE=$(losetup -n -l -O NAME,BACK-INO,BACK-MAJ:MIN \
+        | awk -v ino="${image_ino}" -v mm="${image_majmin}" '$2 == ino && $3 == mm { print $1; exit }')
+    if [ -n "${LOOP_DEVICE}" ]; then
+        log "reusing ${LOOP_DEVICE} already attached to ${DATA_IMAGE}"
+    else
+        LOOP_DEVICE=$(losetup -f)
+    fi
+    # 컨테이너의 /dev 는 시작 때의 장치만 있다. 노드가 새로 만든 loop 장치는 여기서 만든다.
+    if [ ! -b "${LOOP_DEVICE}" ]; then
+        mknod "${LOOP_DEVICE}" b 7 "${LOOP_DEVICE#/dev/loop}"
+    fi
+    if ! losetup "${LOOP_DEVICE}" >/dev/null 2>&1; then
+        losetup --direct-io=on --sector-size 4096 "${LOOP_DEVICE}" "${DATA_IMAGE}"
+        log "attached ${DATA_IMAGE} to ${LOOP_DEVICE} (direct-io, 4KiB sectors)"
+    else
+        losetup -c "${LOOP_DEVICE}"
+    fi
+    DATA_DEVICE="${LOOP_DEVICE}"
 }
 
 if ! grep -qw nfsd /proc/filesystems; then
@@ -33,6 +76,10 @@ fi
 
 if ! mountpoint -q /proc/fs/nfsd; then
     mount -t nfsd nfsd /proc/fs/nfsd
+fi
+
+if [ -n "${DATA_IMAGE}" ]; then
+    attach_image
 fi
 
 # 데이터 디스크: 아무 것도 없을 때만 XFS 로 만든다. 다른 파일 시스템이나 알 수 없는 내용이 있으면
@@ -62,6 +109,10 @@ mount -o prjquota "${DATA_DEVICE}" "${DATA_MOUNT}"
 if ! xfs_quota -x -c "state -p" "${DATA_MOUNT}" | grep -q "Enforcement: ON"; then
     log "project quota enforcement is off on ${DATA_MOUNT}"
     exit 1
+fi
+if [ -n "${LOOP_DEVICE}" ]; then
+    # 파일을 키웠으면 파일 시스템도 늘린다(그대로면 바뀌는 것 없음).
+    xfs_growfs "${DATA_MOUNT}" >/dev/null
 fi
 mkdir -p "${DATA_MOUNT}/exports" "${DATA_MOUNT}/nfs-state" "${EXPORT_ROOT}" "${STATE_DIR}"
 mount --bind "${DATA_MOUNT}/exports" "${EXPORT_ROOT}"
@@ -105,6 +156,10 @@ QUOTA_PID=""
 release_data() {
     # nfsd 를 멈추고 내보내기를 비운 뒤 풀어야 블록 장치가 비어 다음 파드가 붙일 수 있다.
     umount "${EXPORT_ROOT}" "${STATE_DIR}" "${DATA_MOUNT}" 2>/dev/null || true
+    # loop 장치도 뗀다. 아직 쓰는 곳이 있으면 마지막 사용이 끝날 때 떼어진다(losetup 의 자동 떼기).
+    if [ -n "${LOOP_DEVICE}" ]; then
+        losetup -d "${LOOP_DEVICE}" 2>/dev/null || true
+    fi
 }
 
 stop() {
