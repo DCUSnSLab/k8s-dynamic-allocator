@@ -2,11 +2,11 @@
 
   desired   = min(max(R, 요청률 몫, 겹침 몫, 수요), N - 받아 간 요청)
   준비 시간 = 최근 Ready 된 파드의 생성 → Ready 시간 p90(관측값)
-  요청률    = 최근 20건(epsilon 과 무관)의 도착 속도
+  최근 요청 = 최근 20건(epsilon 과 무관). 두 몫 모두 이것만 본다
+  요청률    = 최근 요청의 도착 속도
   요청률 몫 = 사전 준비 파드 r 개가 모두 준비 중일 확률(손실 공식, 부하 = 요청률 x 준비 시간)이
               epsilon 이하인 가장 작은 r
-  K         = ceil(1 / epsilon). epsilon 0.05 면 최근 20건
-  겹침 몫   = 최근 K 건 각각의 "직전 준비 시간 안에 온 요청 수(자기 포함)" 의 (1 - epsilon) 분위
+  겹침 몫   = 최근 요청 각각의 "직전 준비 시간 안에 온 요청 수(자기 포함)" 의 (1 - epsilon) 분위
   목표      = 쿨다운 창 안의 desired 최댓값
   쿨다운    = 준비 시간
 
@@ -22,12 +22,15 @@ R 은 바닥이다. 사전 준비 파드 하나를 쓰면 대신할 파드가 Re
              정해지지만, 실제로는 한꺼번에 만든 파드가 함께 느려져 평균으로 계산하면 실제
              대기가 epsilon 을 넘는다(12/15 실험 2, 목표 5% 에서 7.2%). epsilon 은 넘지 않을
              상한이므로 준비 시간은 p90 을 쓴다.
-             요청률은 epsilon 과 무관하게 최근 20건으로 잰다. epsilon 마다 건수가 다르면
-             부하가 바뀔 때 반응 속도가 달라져(1% 는 100건이라 느림) epsilon 의 순서가 뒤집힌다.
   겹침 몫    최근 요청에서 실제로 센다. 무작위 가정보다 몰려 오는 도착을 잡는다.
-K 는 허용 확률 epsilon 을 "K 건 중 1 건" 으로 셀 수 있는 가장 작은 표본이다. 새 상수가
-아니라 epsilon 에서 나온다(겹침 몫에만 쓴다). 수요(대기 + 아직 파드를 못 받은 요청)가
-더 크면 수요를 따른다.
+             20건이면 epsilon 0.10 은 세 번째, 0.05 는 두 번째로 큰 값이고, 0.05 보다 작으면
+             가장 큰 값이다(20건으로 셀 수 있는 가장 엄격한 값).
+두 몫 모두 epsilon 과 무관하게 최근 20건을 본다. 보는 건수가 epsilon 에서 나오면(1/epsilon)
+epsilon 을 바꿀 때 요청률이 부하 변화를 따라가는 속도와 몰림을 기억하는 길이도 같이 바뀐다
+(1% 면 100건이라 부하가 바뀐 뒤 늦게 따라가고, 저부하에서는 몰림을 20분 넘게 기억한다).
+그래서 epsilon 은 "얼마나 모자라도 되나" 만 정하고, 건수는 기본 epsilon 0.05 를 "20 건 중
+1 건" 으로 셀 수 있는 가장 작은 표본 20 으로 둔다. 0.05 에서는 1/epsilon 일 때와 같다.
+수요(대기 + 아직 파드를 못 받은 요청)가 더 크면 수요를 따른다.
 
 고정 모드(비교군)는 R 을 그대로 쓴다. 요청률, 겹침, 수요를 보지 않는다.
 쿨다운 길이는 설정이 아니라 관측값에서 나온다.
@@ -52,9 +55,9 @@ class BufferPolicy:
     # 쿨다운에 쓰는 분위. 높은 쪽이 맞다 - "줄였다가 되돌려지지 않으려면 얼마나
     # 기다려야 하나"의 답이고, 중앙값으로 맞추면 절반은 되돌려진다.
     COOLDOWN_QUANTILE = 0.9
-    # 요청률을 재는 최근 도착 수. epsilon 과 무관하게 같은 수를 써서 epsilon 은 여유만 정하게
-    # 한다. 20 은 주 실험 epsilon 0.05 의 K 와 같다.
-    RATE_SAMPLES = 20
+    # 두 몫이 보는 최근 도착 수. epsilon 과 무관하게 같은 수를 써서 epsilon 은 여유만 정하게
+    # 한다. 20 은 기본 epsilon 0.05 를 "20 건 중 1 건" 으로 셀 수 있는 가장 작은 표본이다.
+    RECENT_SAMPLES = 20
 
     def __init__(self, queues):
         self.queues = queues
@@ -98,15 +101,6 @@ class BufferPolicy:
         return {"desired": want, "bound_by": bound}
 
     @staticmethod
-    def sample_size(epsilon: float) -> int:
-        """허용 확률 epsilon 을 "K 건 중 1 건" 으로 셀 수 있는 가장 작은 표본 K = ceil(1/epsilon)."""
-        eps = float(epsilon)
-        if not 0.0 < eps < 1.0:
-            raise ValueError(f"epsilon must be in (0, 1): {epsilon!r}")
-        # 0.05 처럼 이진수로 정확히 안 되는 값에서 21 이 되지 않게 반올림 오차를 깎는다.
-        return int(math.ceil(1.0 / eps - 1e-9))
-
-    @staticmethod
     def overlap_counts(times: List[float], lead: float, last: int) -> List[int]:
         """시각순 도착 times 의 마지막 last 건마다, 직전 lead 초 안에 온 도착 수(자기 포함).
 
@@ -130,7 +124,8 @@ class BufferPolicy:
         """값들의 (1 - epsilon) 분위. 정렬한 값의 ceil((1 - epsilon) n) 번째(1부터 셈).
 
         20개, epsilon 0.05 면 19 번째, 즉 두 번째로 큰 값이다. 20 건 중 19 건은 이 수의
-        사전 준비 파드로 바로 받았다는 뜻이다. 비어 있으면 0.
+        사전 준비 파드로 바로 받았다는 뜻이다. epsilon 0.10 이면 18 번째(세 번째로 큰 값),
+        0.05 보다 작으면 20 번째(가장 큰 값)다. 비어 있으면 0.
         """
         if not values:
             return 0
@@ -169,22 +164,22 @@ class BufferPolicy:
 
         준비 시간 표본이 모자라면(기동 직후) None 이다. 그때는 R 과 수요만 쓴다.
 
-        요청률은 최근 RATE_SAMPLES(20) 건 가운데 가장 오래된 도착부터 지금까지의 간격으로
+        요청률은 최근 RECENT_SAMPLES(20) 건 가운데 가장 오래된 도착부터 지금까지의 간격으로
         잰다((20 - 1) / (지금 - 가장 오래된 도착)). 지금 시각을 쓰므로 요청이 끊기면 요청률이
         저절로 내려간다. 20 건이 모이기 전에는 요청률 몫을 쓰지 않는다 - 두 건이 1초
         간격으로 오면 초당 1건으로 읽히는 것처럼, 적은 건수의 요청률은 크게 흔들린다.
-        겹침 몫은 있는 만큼(최대 K 건)으로 센다. 실제로 몰려 온 것은 건수가 적어도 사실이다.
+        겹침 몫은 있는 만큼(최대 20 건)으로 센다. 실제로 몰려 온 것은 건수가 적어도 사실이다.
         준비 시간은 두 몫과 쿨다운 모두 p90 이다.
         """
         lead = self.ready_time_quantile(compute_type)
         if lead is None:
             return None
-        size = self.sample_size(epsilon)
+        size = self.RECENT_SAMPLES
         times = sorted(float(t) for t in arrival_times)
-        recent = times[-self.RATE_SAMPLES:]
+        recent = times[-self.RECENT_SAMPLES:]
         rate_r = None
         rate_per_s = None
-        if len(recent) >= self.RATE_SAMPLES:
+        if len(recent) >= self.RECENT_SAMPLES:
             span = max(1e-6, float(now) - recent[0])
             rate_per_s = (len(recent) - 1) / span
             rate_r = self.loss_reserve(rate_per_s * lead, epsilon)
@@ -297,7 +292,7 @@ class BufferPolicy:
 
         줄였다가 바로 필요해지면 사용자가 파드를 다시 세우는 시간만큼 기다린다. 그보다
         짧게 기다리고 줄일 이유가 없다. 그보다 길게 붙잡는 일은 겹침 몫이 맡는다 - 최근
-        K 건에 몰림이 남아 있는 동안 겹침 몫이 목표를 그만큼 유지한다.
+        20 건에 몰림이 남아 있는 동안 겹침 몫이 목표를 그만큼 유지한다.
 
         표본이 모자란 때(기동 직후)는 0 을 돌려준다.
         """

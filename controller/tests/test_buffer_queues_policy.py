@@ -377,13 +377,10 @@ class BufferPolicyTests(unittest.TestCase):
             {"desired": 30, "bound_by": "room"},
         )
 
-    def test_sample_size_comes_from_epsilon(self):
-        self.assertEqual(BufferPolicy.sample_size(0.05), 20)
-        self.assertEqual(BufferPolicy.sample_size(0.1), 10)
-        self.assertEqual(BufferPolicy.sample_size(0.2), 5)
-        self.assertEqual(BufferPolicy.sample_size(0.03), 34)
-        with self.assertRaises(ValueError):
-            BufferPolicy.sample_size(0.0)
+    def test_upper_quantile_of_twenty_by_epsilon(self):
+        # 20개에서 epsilon 0.10 은 세 번째, 0.05 는 두 번째, 0.01 은 가장 큰 값.
+        values = list(range(1, 21))
+        self.assertEqual([BufferPolicy.upper_quantile(values, e) for e in (0.10, 0.05, 0.01)], [18, 19, 20])
 
     def test_overlap_counts_requests_in_the_previous_ready_time(self):
         # (t - lead, t] 안의 도착 수(자기 포함).
@@ -445,8 +442,8 @@ class BufferPolicyTests(unittest.TestCase):
         self.assertEqual(info["rate_r"], 1)
         self.assertEqual(info["overlap_r"], 5)
 
-    def test_rate_uses_the_same_twenty_arrivals_for_every_epsilon(self):
-        """요청률은 epsilon 과 무관하게 최근 20건으로 잰다. epsilon 은 여유(몇 개 둘지)만 정한다."""
+    def test_both_shares_use_the_same_twenty_arrivals_for_every_epsilon(self):
+        """두 몫 모두 epsilon 과 무관하게 최근 20건을 본다. epsilon 은 여유(몇 개 둘지)만 정한다."""
         # 초당 0.71건, 준비 8.2초(부하 5.82).
         policy = self._with_ready_times((8.2, 8.2, 8.2))
         gap = 1.0 / 0.71
@@ -458,9 +455,11 @@ class BufferPolicyTests(unittest.TestCase):
             self.assertAlmostEqual(info["rate_per_s"], 0.71)
         # 같은 요청률에서 목표가 작을수록 더 둔다(12, 10, 9).
         self.assertEqual([infos[e]["rate_r"] for e in (0.01, 0.05, 0.10)], [12, 10, 9])
-        # 겹침 몫은 지금처럼 최근 K = ceil(1/epsilon) 건을 본다.
-        self.assertEqual([infos[e]["sample_size"] for e in (0.01, 0.05, 0.10)], [100, 20, 10])
-        # 20건이 안 되면 epsilon 이 커도(K=10) 요청률 몫을 쓰지 않는다.
+        # 겹침 몫도 epsilon 과 무관하게 최근 20건을 본다.
+        self.assertEqual([infos[e]["sample_size"] for e in (0.01, 0.05, 0.10)], [20, 20, 20])
+        # 20건 앞의 몰림(0초에 80건)은 1% 에서도 세지 않는다(예전처럼 100건을 보면 80 이 된다).
+        self.assertEqual([infos[e]["overlap_r"] for e in (0.01, 0.05, 0.10)], [6, 6, 6])
+        # 20건이 안 되면 epsilon 이 커도 요청률 몫을 쓰지 않는다.
         self.assertIsNone(policy.observed_reserve("general", arrivals[-15:], now, 0.10)["rate_r"])
 
     def test_rate_share_waits_for_k_arrivals_but_overlap_counts_what_came(self):
@@ -469,7 +468,7 @@ class BufferPolicyTests(unittest.TestCase):
         self.assertIsNone(info["rate_r"])
         self.assertEqual(info["overlap_r"], 3)
         self.assertEqual(info["arrivals_n"], 3)
-        # 오래된 도착은 최근 K 건 밖이면 요청률에 들지 않는다.
+        # 오래된 도착은 최근 20 건 밖이면 요청률에 들지 않는다.
         old_and_recent = [0.0] * 5 + [1000.0 + 30.0 * i for i in range(20)]
         info = policy.observed_reserve("general", old_and_recent, 1600.0, 0.05)
         self.assertEqual(info["arrivals_n"], 20)
