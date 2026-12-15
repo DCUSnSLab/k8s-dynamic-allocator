@@ -1027,6 +1027,7 @@ class DirectReconcilerTests(unittest.TestCase):
         world = World(capacity=5, reserve=2)
         provider, queues, tickets, allocator, reconciler = make(world)
         reconciler.policy.ready_time_quantile = lambda compute_type, quantile=0.9: 5.0
+        reconciler.policy.ready_time_mean = lambda compute_type: 5.0
         now = time.time()
         queues.recent_arrivals = lambda compute_type: [now - 2.0 + 0.1 * i for i in range(20)]
         ids = world.enqueue(5)
@@ -1057,6 +1058,7 @@ class DirectReconcilerTests(unittest.TestCase):
         world = World(capacity=10, reserve=2)
         provider, queues, tickets, allocator, reconciler = make(world)
         reconciler.policy.ready_time_quantile = lambda compute_type, quantile=0.9: 5.0
+        reconciler.policy.ready_time_mean = lambda compute_type: 5.0
         now = time.time()
         queues.recent_arrivals = lambda compute_type: [now - 2.0 + 0.1 * i for i in range(20)]
         world.enqueue(3)
@@ -1072,6 +1074,7 @@ class DirectReconcilerTests(unittest.TestCase):
             world.add_pod(f"busy-{i}", "assigned", {}, ready=True)
         provider, queues, tickets, allocator, reconciler = make(world)
         reconciler.policy.ready_time_quantile = lambda compute_type, quantile=0.9: 5.0
+        reconciler.policy.ready_time_mean = lambda compute_type: 5.0
         now = time.time()
         queues.recent_arrivals = lambda compute_type: [now - 2.0 + 0.1 * i for i in range(20)]
         outcome = reconciler.reconcile_type(CT)
@@ -1084,9 +1087,10 @@ class DirectReconcilerTests(unittest.TestCase):
         world = World(capacity=10, reserve=2)
         provider, queues, tickets, allocator, reconciler = make(world)
         reconciler.policy.ready_time_quantile = lambda compute_type, quantile=0.9: 4.0
+        reconciler.policy.ready_time_mean = lambda compute_type: 4.0
         reconciler.policy.cooldown_seconds = lambda compute_type: 0.0
         now = time.time()
-        # 최근 20건이 3초 간격(지난 60초): 요청률 19/60 x 준비 4초 = 평균 1.27건 -> 4.
+        # 최근 20건이 3초 간격(지난 60초): 부하 19/60 x 준비 평균 4초 = 1.27 -> B(3)=0.099, B(4)=0.031 -> 4.
         # 겹침은 직전 4초 안에 앞 요청 하나뿐이라 2.
         queues.recent_arrivals = lambda compute_type: [now - 60.0 + 3.0 * i for i in range(20)]
         outcome = reconciler.reconcile_type(CT)
@@ -1112,6 +1116,7 @@ class DirectReconcilerTests(unittest.TestCase):
         world = World(capacity=10, reserve=2)
         provider, queues, tickets, allocator, reconciler = make(world)
         reconciler.policy.ready_time_quantile = lambda compute_type, quantile=0.9: 4.0
+        reconciler.policy.ready_time_mean = lambda compute_type: 4.0
         reconciler.policy.cooldown_seconds = lambda compute_type: 0.0
         now = time.time()
         spread = [now - 600.0 + 40.0 * i for i in range(14)]
@@ -1138,6 +1143,7 @@ class DirectReconcilerTests(unittest.TestCase):
         world = World(capacity=10, reserve=2)
         provider, queues, tickets, allocator, reconciler = make(world)
         reconciler.policy.ready_time_quantile = lambda compute_type, quantile=0.9: 4.0
+        reconciler.policy.ready_time_mean = lambda compute_type: 4.0
 
         def broken(compute_type):
             raise FakeQueueUnavailable("redis down")
@@ -1155,6 +1161,7 @@ class DirectReconcilerTests(unittest.TestCase):
         reconciler.reserve_mode = "fixed"
         reconciler.policy.cooldown_seconds = lambda compute_type: 30.0
         reconciler.policy.ready_time_quantile = lambda compute_type, quantile=0.9: 4.0
+        reconciler.policy.ready_time_mean = lambda compute_type: 4.0
         now = time.time()
         queues.recent_arrivals = lambda compute_type: [now - 1.0 + 0.05 * i for i in range(20)]
         ids = world.enqueue(5)
