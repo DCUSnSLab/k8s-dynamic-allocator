@@ -1,14 +1,14 @@
 """웜 버퍼의 목표 정책: 동적 R 과 축소 쿨다운. 집행(파드 생성, 삭제)과 떼어 둔다.
 
   desired   = min(max(R, 요청률 몫, 겹침 몫, 수요), N - 받아 간 요청)
-  준비 시간 = 최근 Ready 된 파드의 생성 → Ready 시간 평균(관측값)
+  준비 시간 = 최근 Ready 된 파드의 생성 → Ready 시간 p90(관측값)
   요청률    = 최근 20건(epsilon 과 무관)의 도착 속도
   요청률 몫 = 사전 준비 파드 r 개가 모두 준비 중일 확률(손실 공식, 부하 = 요청률 x 준비 시간)이
               epsilon 이하인 가장 작은 r
   K         = ceil(1 / epsilon). epsilon 0.05 면 최근 20건
   겹침 몫   = 최근 K 건 각각의 "직전 준비 시간 안에 온 요청 수(자기 포함)" 의 (1 - epsilon) 분위
   목표      = 쿨다운 창 안의 desired 최댓값
-  쿨다운    = 준비 시간 p90
+  쿨다운    = 준비 시간
 
 R 은 바닥이다. 사전 준비 파드 하나를 쓰면 대신할 파드가 Ready 가 되기까지 준비 시간이
 걸린다. 도착한 요청이 바로 받으려면 "자기 + 직전 준비 시간 안에 먼저 온 요청 수" 만큼
@@ -18,9 +18,10 @@ R 은 바닥이다. 사전 준비 파드 하나를 쓰면 대신할 파드가 Re
              사전 준비 파드를 r 개 두면, 모두 준비 중일 때 온 요청은 그중 하나를 기다려
              받으므로 준비 중인 사전 준비 파드는 r 개를 넘지 않는다. 그래서 "준비 시간 동안
              r 건 이상 올 확률"(포아송 꼬리)이 아니라 자리 r 개가 다 찰 확률(손실 공식)이
-             바로 받지 못할 확률이다. 이 확률은 준비 시간의 분포와 무관하게 평균만으로
-             정해지므로 준비 시간은 평균을 쓴다. 높은 분위를 쓰면 모든 파드가 느린 쪽만큼
-             걸린다고 보는 셈이라 epsilon 과 상관없이 넉넉해져 epsilon 이 결과를 가르지 못한다.
+             바로 받지 못할 확률이다. 준비 시간이 파드마다 따로 정해진다면 이 확률은 평균만으로
+             정해지지만, 실제로는 한꺼번에 만든 파드가 함께 느려져 평균으로 계산하면 실제
+             대기가 epsilon 을 넘는다(12/15 실험 2, 목표 5% 에서 7.2%). epsilon 은 넘지 않을
+             상한이므로 준비 시간은 p90 을 쓴다.
              요청률은 epsilon 과 무관하게 최근 20건으로 잰다. epsilon 마다 건수가 다르면
              부하가 바뀔 때 반응 속도가 달라져(1% 는 100건이라 느림) epsilon 의 순서가 뒤집힌다.
   겹침 몫    최근 요청에서 실제로 센다. 무작위 가정보다 몰려 오는 도착을 잡는다.
@@ -139,7 +140,7 @@ class BufferPolicy:
 
     @staticmethod
     def loss_reserve(offered: float, epsilon: float) -> int:
-        """부하 offered(= 요청률 x 준비 시간 평균)에서 자리 r 개가 모두 찰 확률이 epsilon 이하인
+        """부하 offered(= 요청률 x 준비 시간)에서 자리 r 개가 모두 찰 확률이 epsilon 이하인
         가장 작은 r(손실 공식). 소수가 아니라 정수로 올려 epsilon 을 넘지 않게 한다.
 
         B(0) = 1, B(r) = a B(r-1) / (r + a B(r-1)). 점화식이라 큰 부하에서도 넘치지 않는다.
@@ -173,9 +174,9 @@ class BufferPolicy:
         저절로 내려간다. 20 건이 모이기 전에는 요청률 몫을 쓰지 않는다 - 두 건이 1초
         간격으로 오면 초당 1건으로 읽히는 것처럼, 적은 건수의 요청률은 크게 흔들린다.
         겹침 몫은 있는 만큼(최대 K 건)으로 센다. 실제로 몰려 온 것은 건수가 적어도 사실이다.
-        준비 시간은 두 몫 모두 평균이다(쿨다운만 p90).
+        준비 시간은 두 몫과 쿨다운 모두 p90 이다.
         """
-        lead = self.ready_time_mean(compute_type)
+        lead = self.ready_time_quantile(compute_type)
         if lead is None:
             return None
         size = self.sample_size(epsilon)
@@ -276,8 +277,8 @@ class BufferPolicy:
         """최근 Ready 된 파드의 생성 → Ready 시간의 분위수(기본 p90). 표본이 모자라면 None.
 
         사전 준비 파드가 쓰이면 리컨실러는 파드 이벤트로 바로 깨어나 대신할 파드를 만든다.
-        그래서 준비 시간은 생성 → Ready 로 본다. 쿨다운에 쓴다 - 높은 분위라야 준비가
-        평소보다 늦어지는 때에도 줄였다가 되돌려지지 않는다.
+        그래서 준비 시간은 생성 → Ready 로 본다. 두 몫과 쿨다운에 쓴다 - 높은 분위라야 준비가
+        평소보다 늦어지는 때에도 모자라지 않는다.
         """
         with self._churn_lock:
             local = list(self._churn_state(compute_type)["creates"])
@@ -285,18 +286,6 @@ class BufferPolicy:
         if len(creates) < self.cooldown_min_samples:
             return None
         return float(creates[min(len(creates) - 1, int(len(creates) * quantile))])
-
-    def ready_time_mean(self, compute_type: str) -> Optional[float]:
-        """최근 Ready 된 파드의 생성 → Ready 시간 평균. 두 몫의 준비 시간이다. 표본이 모자라면 None.
-
-        표본은 쿨다운과 같은 최근 표본이다. 준비가 느려지면 평균도 따라 올라간다.
-        """
-        with self._churn_lock:
-            local = list(self._churn_state(compute_type)["creates"])
-        creates = self._shared_or_local(compute_type, "create", local)
-        if len(creates) < self.cooldown_min_samples:
-            return None
-        return float(sum(creates)) / len(creates)
 
     def create_time_seconds(self, compute_type: str, quantile: float = COOLDOWN_QUANTILE) -> float:
         """ready_time_quantile 과 같고, 표본이 모자라면 0."""
@@ -364,7 +353,7 @@ class BufferPolicy:
     def note_create_time(self, compute_type: str, uid: str, created: datetime, ready: datetime) -> None:
         """파드가 Ready 가 된 순간, 생성 → Ready 시간을 표본에 넣는다.
 
-        준비 시간(두 몫은 평균, 쿨다운은 p90)이 되는 값이다. Ready 이벤트는 같은 파드에 여러 번 오므로 uid 로
+        준비 시간(두 몫과 쿨다운)이 되는 값이다. Ready 이벤트는 같은 파드에 여러 번 오므로 uid 로
         한 번만 센다. 시각이 없으면 조용히 넘어간다 - 추정기는 표본이 모자라면 스스로
         비켜선다.
         """
