@@ -448,7 +448,7 @@ class BufferPolicyTests(unittest.TestCase):
         self.assertEqual(info["overlap_r"], 5)
 
     def test_each_share_uses_the_same_arrivals_for_every_epsilon(self):
-        """요청률은 최근 20건, 겹침은 최근 100건을 epsilon 과 무관하게 본다. epsilon 은 상한만 정한다."""
+        """두 몫은 epsilon 과 무관하게 같은 최근 K(기본 20) 건을 본다. epsilon 은 상한만 정한다."""
         # 초당 0.71건, 준비 8.2초(만들어지는 중 평균 5.82개).
         policy = self._with_ready_times((8.2, 8.2, 8.2))
         gap = 1.0 / 0.71
@@ -458,20 +458,43 @@ class BufferPolicyTests(unittest.TestCase):
         for info in infos.values():
             self.assertEqual(info["arrivals_n"], 20)
             self.assertAlmostEqual(info["rate_per_s"], 0.71)
-            self.assertEqual(info["sample_size"], 100)
+            self.assertEqual(info["sample_size"], 20)
         # 같은 요청률에서 상한이 작을수록 더 둔다.
         # P(X>=9)=0.135, P(X>=10)=0.072, P(X>=11)=0.036, P(X>=12)=0.016, P(X>=13)=0.007.
         self.assertEqual([infos[e]["rate_r"] for e in (0.01, 0.05, 0.10)], [13, 11, 10])
-        # 겹침 몫은 0초에 몰린 80건(겹침 수 1~80)까지 100건을 센다.
-        # 0.01 은 두 번째(79), 0.05 는 여섯 번째(75), 0.10 은 열한 번째(70)로 큰 값.
-        self.assertEqual([infos[e]["overlap_r"] for e in (0.01, 0.05, 0.10)], [79, 75, 70])
-        # 20건이 안 되면 epsilon 이 커도 요청률 몫을 쓰지 않는다.
-        self.assertIsNone(policy.observed_reserve("general", arrivals[-15:], now, 0.10)["rate_r"])
+        # 겹침 몫도 최근 20건만 센다. 1.41초 간격이고 준비 8.2초라 각 요청 직전 창에 자기 포함
+        # 6건(5 x 1.41 = 7.0 < 8.2 < 6 x 1.41)이 들어, 0초에 몰린 80건은 세지 않는다.
+        self.assertEqual([infos[e]["overlap_r"] for e in (0.01, 0.05, 0.10)], [6, 6, 6])
 
-    def test_rate_share_waits_for_k_arrivals_but_overlap_counts_what_came(self):
+    def test_arrival_samples_sets_how_long_a_past_burst_is_remembered(self):
+        """K 가 길면 지나간 몰림을 오래 붙잡고, 짧으면 금방 잊는다(실험 2 의 10, 20, 50 건)."""
         policy = self._with_ready_times((4.0, 5.0, 5.0))
-        info = policy.observed_reserve("general", [100.0, 100.5, 101.0], 101.5, 0.05)
+        # 0~2초에 40건이 몰리고, 100초부터 10초 간격 20건. 지금 290초.
+        burst = [0.05 * i for i in range(40)]
+        steady = [100.0 + 10.0 * i for i in range(20)]
+        results = {}
+        for k in (10, 20, 50):
+            policy.arrival_samples = k
+            results[k] = policy.observed_reserve("general", burst + steady, 290.0, 0.05)
+        # 10건, 20건은 몰림이 창 밖이라 겹침 몫 1, 요청률 몫은 초당 0.1건(평균 0.47개) -> P(X>=3)=0.012 -> 3.
+        for k in (10, 20):
+            self.assertEqual(results[k]["overlap_r"], 1)
+            self.assertAlmostEqual(results[k]["rate_per_s"], 0.1)
+            self.assertEqual(results[k]["rate_r"], 3)
+        # 50건은 몰림 30건(겹침 수 11~40)이 아직 창 안이다. 50건의 세 번째로 큰 값 38.
+        self.assertEqual(results[50]["arrivals_n"], 50)
+        self.assertEqual(results[50]["overlap_r"], 38)
+
+    def test_both_shares_wait_for_min_arrivals_then_use_what_came(self):
+        # 시험 설정의 최소 표본은 3 이다(운영 10).
+        policy = self._with_ready_times((4.0, 5.0, 5.0))
+        info = policy.observed_reserve("general", [100.0, 100.5], 101.5, 0.05)
         self.assertIsNone(info["rate_r"])
+        self.assertIsNone(info["overlap_r"])
+        self.assertEqual(info["arrivals_n"], 2)
+        # 최소 표본이 모이면 K 건이 다 차지 않아도 있는 만큼으로 두 몫을 다 쓴다.
+        info = policy.observed_reserve("general", [100.0, 100.5, 101.0], 101.5, 0.05)
+        self.assertIsNotNone(info["rate_r"])
         self.assertEqual(info["overlap_r"], 3)
         self.assertEqual(info["arrivals_n"], 3)
         # 오래된 도착은 최근 20 건 밖이면 요청률에 들지 않는다.
