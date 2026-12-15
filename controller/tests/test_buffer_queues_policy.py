@@ -335,20 +335,21 @@ class BufferPolicyTests(unittest.TestCase):
         with patch.object(time, "monotonic", return_value=510.0):
             self.assertAlmostEqual(policy.cooldown_blocks_scale_down("general", 2, 30.0), 20.0, delta=0.01)
 
-    def test_loss_reserve_is_the_smallest_count_with_all_busy_at_most_epsilon(self):
-        # 자리 r 개가 모두 찰 확률(손실 공식) <= epsilon 인 가장 작은 r. 점화식으로 손계산한 값.
-        self.assertEqual(BufferPolicy.loss_reserve(0.0, 0.05), 0)
-        self.assertEqual(BufferPolicy.loss_reserve(0.25, 0.05), 2)   # B(1)=0.200, B(2)=0.024
-        self.assertEqual(BufferPolicy.loss_reserve(1.0, 0.10), 3)    # B(2)=0.200, B(3)=0.0625
-        self.assertEqual(BufferPolicy.loss_reserve(1.0, 0.05), 4)    # B(3)=0.0625, B(4)=0.0154
-        self.assertEqual(BufferPolicy.loss_reserve(1.0, 0.01), 5)    # B(4)=0.0154, B(5)=0.0031
-        self.assertEqual(BufferPolicy.loss_reserve(3.0, 0.05), 7)    # B(6)=0.0522, B(7)=0.0219
-        # 실험 2 고부하(초당 0.71건 x 준비 8.2초): 목표가 작을수록 더 둔다.
-        self.assertEqual(BufferPolicy.loss_reserve(5.822, 0.10), 9)  # B(8)=0.112, B(9)=0.068
-        self.assertEqual(BufferPolicy.loss_reserve(5.822, 0.05), 10)  # B(10)=0.038
-        self.assertEqual(BufferPolicy.loss_reserve(5.822, 0.01), 12)  # B(11)=0.020, B(12)=0.0094
-        # 큰 부하에서도 넘치지 않는다.
-        self.assertEqual(BufferPolicy.loss_reserve(200.0, 0.05), 202)
+    def test_poisson_reserve_is_the_smallest_count_with_stockout_at_most_epsilon(self):
+        # P(X >= r) <= epsilon 인 가장 작은 r. 손으로 확인한 값.
+        self.assertEqual(BufferPolicy.poisson_reserve(0.0, 0.05), 0)
+        self.assertEqual(BufferPolicy.poisson_reserve(0.25, 0.05), 2)   # P(X>=2)=0.026
+        self.assertEqual(BufferPolicy.poisson_reserve(0.47, 0.05), 3)   # P(X>=2)=0.081, P(X>=3)=0.012
+        self.assertEqual(BufferPolicy.poisson_reserve(1.0, 0.05), 4)    # P(X>=3)=0.080, P(X>=4)=0.019
+        self.assertEqual(BufferPolicy.poisson_reserve(3.0, 0.05), 7)    # P(X>=6)=0.084, P(X>=7)=0.034
+        # 평균 4개가 만들어지는 중: P(X>=7)=0.111, P(X>=8)=0.051, P(X>=9)=0.021, P(X>=10)=0.008.
+        self.assertEqual(
+            [BufferPolicy.poisson_reserve(4.0, e) for e in (0.10, 0.05, 0.01)], [8, 9, 10]
+        )
+        # 큰 평균에서도 넘치지 않고 평균보다 크다.
+        large = BufferPolicy.poisson_reserve(200.0, 0.05)
+        self.assertGreater(large, 200)
+        self.assertLess(large, 240)
 
     def test_the_largest_share_sets_the_target(self):
         self.assertEqual(BufferPolicy.desired_detail(2, 40, 10, 0, rate=4), {"desired": 4, "bound_by": "rate"})
@@ -377,8 +378,11 @@ class BufferPolicyTests(unittest.TestCase):
             {"desired": 30, "bound_by": "room"},
         )
 
-    def test_upper_quantile_of_twenty_by_epsilon(self):
-        # 20개에서 epsilon 0.10 은 세 번째, 0.05 는 두 번째, 0.01 은 가장 큰 값.
+    def test_upper_quantile_by_epsilon(self):
+        # 100개에서 epsilon 0.10 은 열한 번째, 0.05 는 여섯 번째, 0.01 은 두 번째로 큰 값.
+        values = list(range(1, 101))
+        self.assertEqual([BufferPolicy.upper_quantile(values, e) for e in (0.10, 0.05, 0.01)], [90, 95, 99])
+        # 20개뿐이면 epsilon 0.10 은 세 번째, 0.05 는 두 번째, 0.01 은 가장 큰 값.
         values = list(range(1, 21))
         self.assertEqual([BufferPolicy.upper_quantile(values, e) for e in (0.10, 0.05, 0.01)], [18, 19, 20])
 
@@ -414,18 +418,19 @@ class BufferPolicyTests(unittest.TestCase):
         self.assertIsNone(policy.observed_reserve("general", [0.0, 1.0], 2.0, 0.05))
 
     def test_observed_reserve_even_and_bunched_arrivals(self):
-        # 준비 시간 p90 = 5초(표본 4, 5, 5). 두 몫과 쿨다운 모두 p90.
+        # 준비 시간 평균 = 4.67초(표본 4, 5, 5)는 두 몫에, p90 = 5초는 쿨다운에 쓴다.
         policy = self._with_ready_times((4.0, 5.0, 5.0))
+        self.assertAlmostEqual(policy.ready_time_mean("general"), 14.0 / 3.0)
         self.assertEqual(policy.ready_time_quantile("general"), 5.0)
 
-        # 가) 20건이 12초 간격, 지금 240초: 부하 19/240 x 5 = 0.40 -> B(2)=0.053, B(3)=0.007 -> 3.
+        # 가) 20건이 12초 간격, 지금 240초: 평균 19/240 x 4.67 = 0.37 -> P(X>=2)=0.054, P(X>=3)=0.006 -> 3.
         # 겹침은 모두 1.
         even = [12.0 * i for i in range(20)]
         info = policy.observed_reserve("general", even, 240.0, 0.05)
         self.assertEqual(info["arrivals_n"], 20)
         self.assertEqual(info["rate_r"], 3)
         self.assertEqual(info["overlap_r"], 1)
-        self.assertEqual(info["lead_s"], 5.0)
+        self.assertAlmostEqual(info["lead_s"], 14.0 / 3.0)
 
         # 나) 같은 20건, 240초인데 6건이 4초 안에 몰림: 요청률 몫은 같고 겹침 몫은 5.
         singles = [0, 18, 35, 52, 70, 88, 104, 121, 138, 170, 187, 204, 221, 236]
@@ -442,9 +447,9 @@ class BufferPolicyTests(unittest.TestCase):
         self.assertEqual(info["rate_r"], 1)
         self.assertEqual(info["overlap_r"], 5)
 
-    def test_both_shares_use_the_same_twenty_arrivals_for_every_epsilon(self):
-        """두 몫 모두 epsilon 과 무관하게 최근 20건을 본다. epsilon 은 여유(몇 개 둘지)만 정한다."""
-        # 초당 0.71건, 준비 8.2초(부하 5.82).
+    def test_each_share_uses_the_same_arrivals_for_every_epsilon(self):
+        """요청률은 최근 20건, 겹침은 최근 100건을 epsilon 과 무관하게 본다. epsilon 은 상한만 정한다."""
+        # 초당 0.71건, 준비 8.2초(만들어지는 중 평균 5.82개).
         policy = self._with_ready_times((8.2, 8.2, 8.2))
         gap = 1.0 / 0.71
         arrivals = [0.0] * 80 + [1000.0 + gap * i for i in range(20)]
@@ -453,12 +458,13 @@ class BufferPolicyTests(unittest.TestCase):
         for info in infos.values():
             self.assertEqual(info["arrivals_n"], 20)
             self.assertAlmostEqual(info["rate_per_s"], 0.71)
-        # 같은 요청률에서 목표가 작을수록 더 둔다(12, 10, 9).
-        self.assertEqual([infos[e]["rate_r"] for e in (0.01, 0.05, 0.10)], [12, 10, 9])
-        # 겹침 몫도 epsilon 과 무관하게 최근 20건을 본다.
-        self.assertEqual([infos[e]["sample_size"] for e in (0.01, 0.05, 0.10)], [20, 20, 20])
-        # 20건 앞의 몰림(0초에 80건)은 1% 에서도 세지 않는다(예전처럼 100건을 보면 80 이 된다).
-        self.assertEqual([infos[e]["overlap_r"] for e in (0.01, 0.05, 0.10)], [6, 6, 6])
+            self.assertEqual(info["sample_size"], 100)
+        # 같은 요청률에서 상한이 작을수록 더 둔다.
+        # P(X>=9)=0.135, P(X>=10)=0.072, P(X>=11)=0.036, P(X>=12)=0.016, P(X>=13)=0.007.
+        self.assertEqual([infos[e]["rate_r"] for e in (0.01, 0.05, 0.10)], [13, 11, 10])
+        # 겹침 몫은 0초에 몰린 80건(겹침 수 1~80)까지 100건을 센다.
+        # 0.01 은 두 번째(79), 0.05 는 여섯 번째(75), 0.10 은 열한 번째(70)로 큰 값.
+        self.assertEqual([infos[e]["overlap_r"] for e in (0.01, 0.05, 0.10)], [79, 75, 70])
         # 20건이 안 되면 epsilon 이 커도 요청률 몫을 쓰지 않는다.
         self.assertIsNone(policy.observed_reserve("general", arrivals[-15:], now, 0.10)["rate_r"])
 
@@ -474,7 +480,7 @@ class BufferPolicyTests(unittest.TestCase):
         self.assertEqual(info["arrivals_n"], 20)
         self.assertAlmostEqual(info["rate_per_s"], 19.0 / 600.0)
 
-    def test_ready_time_p90_sets_the_cooldown(self):
+    def test_ready_time_mean_and_p90(self):
         policy = self.make()
         self.assertEqual(policy.cooldown_seconds("general"), 0.0)
         created = datetime(2026, 10, 11, tzinfo=timezone.utc)
@@ -485,6 +491,8 @@ class BufferPolicyTests(unittest.TestCase):
         self.assertEqual(policy.create_time_seconds("general"), 20.0)
         self.assertEqual(policy.ready_time_quantile("general"), 20.0)
         self.assertEqual(policy.cooldown_seconds("general"), 20.0)
+        # 두 몫은 평균(5, 6, 7, 20 -> 9.5)을 쓴다.
+        self.assertAlmostEqual(policy.ready_time_mean("general"), 9.5)
 
 
 if __name__ == "__main__":

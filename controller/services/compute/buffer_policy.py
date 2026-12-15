@@ -1,35 +1,38 @@
 """웜 버퍼의 목표 정책: 동적 R 과 축소 쿨다운. 집행(파드 생성, 삭제)과 떼어 둔다.
 
   desired   = min(max(R, 요청률 몫, 겹침 몫, 수요), N - 받아 간 요청)
-  준비 시간 = 최근 Ready 된 파드의 생성 → Ready 시간 p90(관측값)
-  최근 요청 = 최근 20건(epsilon 과 무관). 두 몫 모두 이것만 본다
-  요청률    = 최근 요청의 도착 속도
-  요청률 몫 = 사전 준비 파드 r 개가 모두 준비 중일 확률(손실 공식, 부하 = 요청률 x 준비 시간)이
-              epsilon 이하인 가장 작은 r
-  겹침 몫   = 최근 요청 각각의 "직전 준비 시간 안에 온 요청 수(자기 포함)" 의 (1 - epsilon) 분위
+  준비 시간 = 최근 Ready 된 파드의 생성 → Ready 시간 평균(관측값)
+  요청률    = 최근 20건(epsilon 과 무관)의 도착 속도
+  요청률 몫 = 평균이 (요청률 x 준비 시간) 인 포아송 X 에서 P(X >= r) <= epsilon 인 가장 작은 r
+  겹침 몫   = 최근 100건(epsilon 과 무관) 각각의 "직전 준비 시간 안에 온 요청 수(자기 포함)" 의
+              (1 - epsilon) 분위
   목표      = 쿨다운 창 안의 desired 최댓값
-  쿨다운    = 준비 시간
+  쿨다운    = 준비 시간 p90
 
 R 은 바닥이다. 사전 준비 파드 하나를 쓰면 대신할 파드가 Ready 가 되기까지 준비 시간이
 걸린다. 도착한 요청이 바로 받으려면 "자기 + 직전 준비 시간 안에 먼저 온 요청 수" 만큼
 사전 준비 파드가 있어야 한다. 두 몫은 이 수를 다르게 어림한다.
   요청률 몫  도착이 무작위(포아송)라고 보고 평균 속도로 계산한다. 요청이 끊기면 지금
              시각까지의 간격이 길어져 저절로 내려간다.
-             사전 준비 파드를 r 개 두면, 모두 준비 중일 때 온 요청은 그중 하나를 기다려
-             받으므로 준비 중인 사전 준비 파드는 r 개를 넘지 않는다. 그래서 "준비 시간 동안
-             r 건 이상 올 확률"(포아송 꼬리)이 아니라 자리 r 개가 다 찰 확률(손실 공식)이
-             바로 받지 못할 확률이다. 준비 시간이 파드마다 따로 정해진다면 이 확률은 평균만으로
-             정해지지만, 실제로는 한꺼번에 만든 파드가 함께 느려져 평균으로 계산하면 실제
-             대기가 epsilon 을 넘는다(12/15 실험 2, 목표 5% 에서 7.2%). epsilon 은 넘지 않을
-             상한이므로 준비 시간은 p90 을 쓴다.
+             요청마다 파드를 하나 새로 만들므로, 어느 순간 만들어지는 중인 파드 수는 평균이
+             (요청률 x 준비 시간 평균) 인 포아송 분포를 따른다. 준비 시간이 어떤 분포든 같다.
+             요청이 기다리는 것은 사전 준비 파드 r 개가 모두 아직 만들어지는 중일 때뿐이고,
+             그러려면 만들어지는 중인 파드가 r 개 이상이어야 한다. 그래서 P(X >= r) 는 바로
+             받지 못할 확률의 상한이고, epsilon 은 이 상한이다. 준비 시간이 고르면 실제 대기는
+             상한과 같고, 들쭉날쭉하면 그보다 낮다.
+             준비 시간은 평균을 쓴다. 느린 쪽(p90)을 쓰면 모든 파드가 느린 쪽만큼 걸린다고 보는
+             셈이라 상한 위에 여유가 한 번 더 붙고, 한꺼번에 만들어 느려지면 p90 이 뛰어 더
+             만드는 되먹임이 생긴다(12/15 실험 2, epsilon 0.01 에서 목표 42 개, N 에 92 번 막힘).
+             준비가 전체로 느려지면 평균도 따라 오른다.
+             여러 파드가 함께 느려지는 때, 파드 보충이 늦는 때, 부하가 갑자기 바뀌는 순간은 이
+             상한 밖이다.
   겹침 몫    최근 요청에서 실제로 센다. 무작위 가정보다 몰려 오는 도착을 잡는다.
-             20건이면 epsilon 0.10 은 세 번째, 0.05 는 두 번째로 큰 값이고, 0.05 보다 작으면
-             가장 큰 값이다(20건으로 셀 수 있는 가장 엄격한 값).
-두 몫 모두 epsilon 과 무관하게 최근 20건을 본다. 보는 건수가 epsilon 에서 나오면(1/epsilon)
-epsilon 을 바꿀 때 요청률이 부하 변화를 따라가는 속도와 몰림을 기억하는 길이도 같이 바뀐다
-(1% 면 100건이라 부하가 바뀐 뒤 늦게 따라가고, 저부하에서는 몰림을 20분 넘게 기억한다).
-그래서 epsilon 은 "얼마나 모자라도 되나" 만 정하고, 건수는 기본 epsilon 0.05 를 "20 건 중
-1 건" 으로 셀 수 있는 가장 작은 표본 20 으로 둔다. 0.05 에서는 1/epsilon 일 때와 같다.
+             100건이면 epsilon 0.01 은 두 번째, 0.05 는 여섯 번째, 0.10 은 열한 번째로 큰 값이다.
+보는 건수는 epsilon 과 무관하다. 건수가 epsilon 에서 나오면(1/epsilon) epsilon 을 바꿀 때
+요청률이 부하 변화를 따라가는 속도와 몰림을 기억하는 길이도 같이 바뀐다(11/30 식: 0.01 은
+100건이라 부하가 뛴 뒤 1분 넘게 따라가지 못했고, 0.10 은 10건이라 몰릴 때마다 과하게 만들었다).
+그래서 epsilon 은 상한만 정한다. 요청률은 기본 epsilon 0.05 에서 11/30 식이 쓰던 20건(1/0.05),
+겹침은 실험에서 가장 작은 epsilon 0.01 을 "100 건 중 1 건" 으로 셀 수 있는 가장 작은 표본 100건을 본다.
 수요(대기 + 아직 파드를 못 받은 요청)가 더 크면 수요를 따른다.
 
 고정 모드(비교군)는 R 을 그대로 쓴다. 요청률, 겹침, 수요를 보지 않는다.
@@ -55,9 +58,12 @@ class BufferPolicy:
     # 쿨다운에 쓰는 분위. 높은 쪽이 맞다 - "줄였다가 되돌려지지 않으려면 얼마나
     # 기다려야 하나"의 답이고, 중앙값으로 맞추면 절반은 되돌려진다.
     COOLDOWN_QUANTILE = 0.9
-    # 두 몫이 보는 최근 도착 수. epsilon 과 무관하게 같은 수를 써서 epsilon 은 여유만 정하게
-    # 한다. 20 은 기본 epsilon 0.05 를 "20 건 중 1 건" 으로 셀 수 있는 가장 작은 표본이다.
-    RECENT_SAMPLES = 20
+    # 요청률을 재는 최근 도착 수. epsilon 과 무관하다. 20 은 기본 epsilon 0.05 에서 11/30 식이
+    # 쓰던 건수(1/0.05)다.
+    RATE_SAMPLES = 20
+    # 겹침 몫이 보는 최근 도착 수. epsilon 과 무관하다. 100 은 실험에서 가장 작은 epsilon 0.01 을
+    # "100 건 중 1 건" 으로 셀 수 있는 가장 작은 표본이다. Redis 는 도착을 200 건까지 남긴다.
+    OVERLAP_SAMPLES = 100
 
     def __init__(self, queues):
         self.queues = queues
@@ -123,9 +129,9 @@ class BufferPolicy:
     def upper_quantile(values: List[int], epsilon: float) -> int:
         """값들의 (1 - epsilon) 분위. 정렬한 값의 ceil((1 - epsilon) n) 번째(1부터 셈).
 
-        20개, epsilon 0.05 면 19 번째, 즉 두 번째로 큰 값이다. 20 건 중 19 건은 이 수의
-        사전 준비 파드로 바로 받았다는 뜻이다. epsilon 0.10 이면 18 번째(세 번째로 큰 값),
-        0.05 보다 작으면 20 번째(가장 큰 값)다. 비어 있으면 0.
+        100개, epsilon 0.05 면 95 번째, 즉 여섯 번째로 큰 값이다. 100 건 중 95 건은 이 수의
+        사전 준비 파드로 바로 받았다는 뜻이다. epsilon 0.01 이면 99 번째(두 번째로 큰 값),
+        0.10 이면 90 번째(열한 번째로 큰 값)다. 건수가 적으면 가장 큰 값 쪽으로 간다. 비어 있으면 0.
         """
         if not values:
             return 0
@@ -134,21 +140,24 @@ class BufferPolicy:
         return ordered[min(len(ordered) - 1, max(0, rank - 1))]
 
     @staticmethod
-    def loss_reserve(offered: float, epsilon: float) -> int:
-        """부하 offered(= 요청률 x 준비 시간)에서 자리 r 개가 모두 찰 확률이 epsilon 이하인
-        가장 작은 r(손실 공식). 소수가 아니라 정수로 올려 epsilon 을 넘지 않게 한다.
+    def poisson_reserve(mean_arrivals: float, epsilon: float) -> int:
+        """평균이 mean_arrivals 인 포아송 X 에서 P(X >= r) <= epsilon 인 가장 작은 r.
 
-        B(0) = 1, B(r) = a B(r-1) / (r + a B(r-1)). 점화식이라 큰 부하에서도 넘치지 않는다.
+        mean_arrivals 는 요청률 x 준비 시간 평균, 곧 만들어지는 중인 파드 수의 평균이다.
+        사전 준비 파드 r 개가 모두 만들어지는 중이려면 X >= r 이어야 하므로 이 확률이 바로
+        받지 못할 확률의 상한이다. 확률은 점화식으로 더해 큰 평균에서도 넘치지 않는다.
         """
-        a = max(0.0, float(offered))
+        m = max(0.0, float(mean_arrivals))
         eps = float(epsilon)
-        if a == 0.0:
+        if m == 0.0:
             return 0
-        blocked = 1.0
+        pmf = math.exp(-m)
+        below = 0.0  # P(X < r)
         r = 0
-        while blocked > eps:
+        while 1.0 - below > eps:
+            below += pmf
             r += 1
-            blocked = a * blocked / (r + a * blocked)
+            pmf *= m / r
             if r > 10000:  # 계산 보호. N 이 훨씬 먼저 묶는다.
                 break
         return r
@@ -164,25 +173,25 @@ class BufferPolicy:
 
         준비 시간 표본이 모자라면(기동 직후) None 이다. 그때는 R 과 수요만 쓴다.
 
-        요청률은 최근 RECENT_SAMPLES(20) 건 가운데 가장 오래된 도착부터 지금까지의 간격으로
+        요청률은 최근 RATE_SAMPLES(20) 건 가운데 가장 오래된 도착부터 지금까지의 간격으로
         잰다((20 - 1) / (지금 - 가장 오래된 도착)). 지금 시각을 쓰므로 요청이 끊기면 요청률이
         저절로 내려간다. 20 건이 모이기 전에는 요청률 몫을 쓰지 않는다 - 두 건이 1초
         간격으로 오면 초당 1건으로 읽히는 것처럼, 적은 건수의 요청률은 크게 흔들린다.
-        겹침 몫은 있는 만큼(최대 20 건)으로 센다. 실제로 몰려 온 것은 건수가 적어도 사실이다.
-        준비 시간은 두 몫과 쿨다운 모두 p90 이다.
+        겹침 몫은 있는 만큼(최대 OVERLAP_SAMPLES, 100 건)으로 센다. 실제로 몰려 온 것은 건수가
+        적어도 사실이다. 준비 시간은 두 몫 모두 평균이다(쿨다운만 p90).
         """
-        lead = self.ready_time_quantile(compute_type)
+        lead = self.ready_time_mean(compute_type)
         if lead is None:
             return None
-        size = self.RECENT_SAMPLES
+        size = self.OVERLAP_SAMPLES
         times = sorted(float(t) for t in arrival_times)
-        recent = times[-self.RECENT_SAMPLES:]
+        recent = times[-self.RATE_SAMPLES:]
         rate_r = None
         rate_per_s = None
-        if len(recent) >= self.RECENT_SAMPLES:
+        if len(recent) >= self.RATE_SAMPLES:
             span = max(1e-6, float(now) - recent[0])
             rate_per_s = (len(recent) - 1) / span
-            rate_r = self.loss_reserve(rate_per_s * lead, epsilon)
+            rate_r = self.poisson_reserve(rate_per_s * lead, epsilon)
         overlap_r = None
         if times:
             overlap_r = self.upper_quantile(self.overlap_counts(times, lead, size), epsilon)
@@ -219,7 +228,7 @@ class BufferPolicy:
         return self._churn.setdefault(
             compute_type,
             {
-                # 파드 생성 → Ready 에 걸린 시간들. 준비 시간(두 몫과 쿨다운)을 정한다.
+                # 파드 생성 → Ready 에 걸린 시간들. 준비 시간(두 몫은 평균, 쿨다운은 p90)을 정한다.
                 "creates": [],
                 # Ready 이벤트는 한 파드에 여러 번 오므로 센 것을 기억한다.
                 "created_seen": [],
@@ -272,8 +281,8 @@ class BufferPolicy:
         """최근 Ready 된 파드의 생성 → Ready 시간의 분위수(기본 p90). 표본이 모자라면 None.
 
         사전 준비 파드가 쓰이면 리컨실러는 파드 이벤트로 바로 깨어나 대신할 파드를 만든다.
-        그래서 준비 시간은 생성 → Ready 로 본다. 두 몫과 쿨다운에 쓴다 - 높은 분위라야 준비가
-        평소보다 늦어지는 때에도 모자라지 않는다.
+        그래서 준비 시간은 생성 → Ready 로 본다. 쿨다운에 쓴다 - 높은 분위라야 준비가
+        평소보다 늦어지는 때에도 줄였다가 되돌려지지 않는다.
         """
         with self._churn_lock:
             local = list(self._churn_state(compute_type)["creates"])
@@ -281,6 +290,18 @@ class BufferPolicy:
         if len(creates) < self.cooldown_min_samples:
             return None
         return float(creates[min(len(creates) - 1, int(len(creates) * quantile))])
+
+    def ready_time_mean(self, compute_type: str) -> Optional[float]:
+        """최근 Ready 된 파드의 생성 → Ready 시간 평균. 두 몫의 준비 시간이다. 표본이 모자라면 None.
+
+        표본은 쿨다운과 같은 최근 표본이다. 준비가 느려지면 평균도 따라 올라간다.
+        """
+        with self._churn_lock:
+            local = list(self._churn_state(compute_type)["creates"])
+        creates = self._shared_or_local(compute_type, "create", local)
+        if len(creates) < self.cooldown_min_samples:
+            return None
+        return float(sum(creates)) / len(creates)
 
     def create_time_seconds(self, compute_type: str, quantile: float = COOLDOWN_QUANTILE) -> float:
         """ready_time_quantile 과 같고, 표본이 모자라면 0."""
@@ -292,7 +313,7 @@ class BufferPolicy:
 
         줄였다가 바로 필요해지면 사용자가 파드를 다시 세우는 시간만큼 기다린다. 그보다
         짧게 기다리고 줄일 이유가 없다. 그보다 길게 붙잡는 일은 겹침 몫이 맡는다 - 최근
-        20 건에 몰림이 남아 있는 동안 겹침 몫이 목표를 그만큼 유지한다.
+        100 건에 몰림이 남아 있는 동안 겹침 몫이 목표를 그만큼 유지한다.
 
         표본이 모자란 때(기동 직후)는 0 을 돌려준다.
         """
@@ -348,7 +369,7 @@ class BufferPolicy:
     def note_create_time(self, compute_type: str, uid: str, created: datetime, ready: datetime) -> None:
         """파드가 Ready 가 된 순간, 생성 → Ready 시간을 표본에 넣는다.
 
-        준비 시간(두 몫과 쿨다운)이 되는 값이다. Ready 이벤트는 같은 파드에 여러 번 오므로 uid 로
+        준비 시간(두 몫은 평균, 쿨다운은 p90)이 되는 값이다. Ready 이벤트는 같은 파드에 여러 번 오므로 uid 로
         한 번만 센다. 시각이 없으면 조용히 넘어간다 - 추정기는 표본이 모자라면 스스로
         비켜선다.
         """
