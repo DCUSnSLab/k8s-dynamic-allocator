@@ -4,7 +4,7 @@
 
   desired = min(max(R, 요청률 몫, 겹침 몫, 수요), N - 받아 간 요청)
             수요 = 대기 + 아직 Ready 파드를 못 받은 요청
-  요청률 몫, 겹침 몫 = 최근 20건(epsilon 과 무관)의 도착과 관측 준비 시간(p90)으로 구한다
+  요청률 몫, 겹침 몫 = 최근 도착(요청률 20건, 겹침 100건, epsilon 과 무관)과 관측 준비 시간(평균)으로 구한다
             (BufferPolicy.observed_reserve)
   목표    = 쿨다운 창 안의 desired 최댓값, 단 지금 남은 자리 이하
   고정 모드(비교군)는 desired = min(R, N - 받아 간 요청)
