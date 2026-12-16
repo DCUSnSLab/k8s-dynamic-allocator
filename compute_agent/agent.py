@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
@@ -212,8 +212,32 @@ async def get_ready():
     )
 
 
+# 컨트롤러가 요청마다 대상 파드 이름을 실어 보낸다(X-Compute-Pod). 파드 IP 는 파드가 지워지면 몇 초 만에
+# 새 파드에 다시 배정된다. 지워진 파드 앞으로 보낸 요청은 연결을 못 맺은 채 매달려 있다가(운영체제가 1, 3,
+# 7, 15초에 연결을 다시 시도한다) 같은 IP 를 받은 새 파드에 닿을 수 있고, 그것이 /unmount 면 새 주인의
+# 세션을 끊는다(12/15, 12/16 실험 2 의 세션 강제 종료 2건). 이름이 이 파드와 다르면 받지 않는다. 이름이 없는
+# 요청은 예전처럼 받는다. 이 파드의 이름은 HOSTNAME 이다(파드 이름, 대신 반납 요청도 이 값을 쓴다).
+POD_NAME = os.environ.get("HOSTNAME", "")
+
+
+def _reject_other_pod(operation: str, target_pod: Optional[str]) -> None:
+    if target_pod and POD_NAME and target_pod != POD_NAME:
+        logger.warning(
+            "[Warning] operation=%s status=rejected reason=other_pod target_pod=%s pod=%s",
+            operation,
+            target_pod,
+            POD_NAME,
+        )
+        # 409 는 "작업 중" 에 이미 쓰므로 뜻이 맞는 421(다른 서버로 갈 요청)을 쓴다.
+        raise HTTPException(
+            status_code=421,
+            detail=f"Request for {target_pod} reached {POD_NAME}",
+        )
+
+
 @app.post("/mount")
-async def mount(request: MountRequest):
+async def mount(request: MountRequest, x_compute_pod: Optional[str] = Header(None)):
+    _reject_other_pod("mount", x_compute_pod)
     if state.status not in [AgentStatus.IDLE, AgentStatus.COMPLETED, AgentStatus.ERROR]:
         raise HTTPException(
             status_code=409,
@@ -246,7 +270,8 @@ async def mount(request: MountRequest):
 
 
 @app.post("/unmount")
-async def unmount():
+async def unmount(x_compute_pod: Optional[str] = Header(None)):
+    _reject_other_pod("unmount", x_compute_pod)
     cleanup_started = time.perf_counter()
 
     if workspace_connector.user_pod_ip is None:
