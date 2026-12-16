@@ -418,19 +418,18 @@ class BufferPolicyTests(unittest.TestCase):
         self.assertIsNone(policy.observed_reserve("general", [0.0, 1.0], 2.0, 0.05))
 
     def test_observed_reserve_even_and_bunched_arrivals(self):
-        # 준비 시간 평균 = 4.67초(표본 4, 5, 5)는 두 몫에, p90 = 5초는 쿨다운에 쓴다.
+        # 준비 시간 p90 = 5초(표본 4, 5, 5)를 두 몫과 쿨다운에 같이 쓴다.
         policy = self._with_ready_times((4.0, 5.0, 5.0))
-        self.assertAlmostEqual(policy.ready_time_mean("general"), 14.0 / 3.0)
         self.assertEqual(policy.ready_time_quantile("general"), 5.0)
 
-        # 가) 20건이 12초 간격, 지금 240초: 평균 19/240 x 4.67 = 0.37 -> P(X>=2)=0.054, P(X>=3)=0.006 -> 3.
+        # 가) 20건이 12초 간격, 지금 240초: 평균 19/240 x 5 = 0.40 -> P(X>=2)=0.061, P(X>=3)=0.008 -> 3.
         # 겹침은 모두 1.
         even = [12.0 * i for i in range(20)]
         info = policy.observed_reserve("general", even, 240.0, 0.05)
         self.assertEqual(info["arrivals_n"], 20)
         self.assertEqual(info["rate_r"], 3)
         self.assertEqual(info["overlap_r"], 1)
-        self.assertAlmostEqual(info["lead_s"], 14.0 / 3.0)
+        self.assertEqual(info["lead_s"], 5.0)
 
         # 나) 같은 20건, 240초인데 6건이 4초 안에 몰림: 요청률 몫은 같고 겹침 몫은 5.
         singles = [0, 18, 35, 52, 70, 88, 104, 121, 138, 170, 187, 204, 221, 236]
@@ -503,7 +502,7 @@ class BufferPolicyTests(unittest.TestCase):
         self.assertEqual(info["arrivals_n"], 20)
         self.assertAlmostEqual(info["rate_per_s"], 19.0 / 600.0)
 
-    def test_ready_time_mean_and_p90(self):
+    def test_ready_time_p90_for_shares_and_cooldown(self):
         policy = self.make()
         self.assertEqual(policy.cooldown_seconds("general"), 0.0)
         created = datetime(2026, 10, 11, tzinfo=timezone.utc)
@@ -514,8 +513,9 @@ class BufferPolicyTests(unittest.TestCase):
         self.assertEqual(policy.create_time_seconds("general"), 20.0)
         self.assertEqual(policy.ready_time_quantile("general"), 20.0)
         self.assertEqual(policy.cooldown_seconds("general"), 20.0)
-        # 두 몫은 평균(5, 6, 7, 20 -> 9.5)을 쓴다.
-        self.assertAlmostEqual(policy.ready_time_mean("general"), 9.5)
+        # 두 몫도 같은 p90(5, 6, 7, 20 -> 20)을 쓴다. 느린 파드 하나만 끝나도 오른다(평균이면 9.5).
+        info = policy.observed_reserve("general", [0.0, 1.0, 2.0, 3.0], 4.0, 0.05)
+        self.assertEqual(info["lead_s"], 20.0)
 
 
 if __name__ == "__main__":

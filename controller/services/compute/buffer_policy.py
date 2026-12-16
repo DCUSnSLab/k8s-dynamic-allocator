@@ -1,7 +1,7 @@
 """웜 버퍼의 목표 정책: 동적 R 과 축소 쿨다운. 집행(파드 생성, 삭제)과 떼어 둔다.
 
   desired   = min(max(R, 요청률 몫, 겹침 몫, 수요), N - 받아 간 요청)
-  준비 시간 = 최근 Ready 된 파드의 생성 → Ready 시간 평균(관측값)
+  준비 시간 = 최근 Ready 된 파드의 생성 → Ready 시간 p90(관측값)
   요청률    = 최근 K 건(BUFFER_ARRIVAL_SAMPLES, 기본 20)의 도착 속도
   요청률 몫 = 평균이 (요청률 x 준비 시간) 인 포아송 X 에서 P(X >= r) <= epsilon 인 가장 작은 r
   겹침 몫   = 같은 최근 K 건 각각의 "직전 준비 시간 안에 온 요청 수(자기 포함)" 의
@@ -14,18 +14,19 @@ R 은 바닥이다. 사전 준비 파드 하나를 쓰면 대신할 파드가 Re
 사전 준비 파드가 있어야 한다. 두 몫은 이 수를 다르게 어림한다.
   요청률 몫  도착이 무작위(포아송)라고 보고 평균 속도로 계산한다. 요청이 끊기면 지금
              시각까지의 간격이 길어져 저절로 내려간다.
-             요청마다 파드를 하나 새로 만들므로, 어느 순간 만들어지는 중인 파드 수는 평균이
-             (요청률 x 준비 시간 평균) 인 포아송 분포를 따른다. 준비 시간이 어떤 분포든 같다.
+             요청마다 파드를 하나 새로 만들므로, 준비 시간이 파드마다 따로 정해진다면 어느 순간
+             만들어지는 중인 파드 수는 평균이 (요청률 x 준비 시간 평균) 인 포아송 분포를 따른다.
              요청이 기다리는 것은 사전 준비 파드 r 개가 모두 아직 만들어지는 중일 때뿐이고,
              그러려면 만들어지는 중인 파드가 r 개 이상이어야 한다. 그래서 P(X >= r) 는 바로
-             받지 못할 확률의 상한이고, epsilon 은 이 상한이다. 준비 시간이 고르면 실제 대기는
-             상한과 같고, 들쭉날쭉하면 그보다 낮다.
-             준비 시간은 평균을 쓴다. 느린 쪽(p90)을 쓰면 모든 파드가 느린 쪽만큼 걸린다고 보는
-             셈이라 상한 위에 여유가 한 번 더 붙고, 한꺼번에 만들어 느려지면 p90 이 뛰어 더
-             만드는 되먹임이 생긴다(12/15 실험 2, epsilon 0.01 에서 목표 42 개, N 에 92 번 막힘).
-             준비가 전체로 느려지면 평균도 따라 오른다.
-             여러 파드가 함께 느려지는 때, 파드 보충이 늦는 때, 부하가 갑자기 바뀌는 순간은 이
-             상한 밖이다.
+             받지 못할 확률의 상한이고, epsilon 은 이 상한이다.
+             준비 시간은 p90 을 쓴다. 이 클러스터에서는 파드를 한꺼번에 만들면 노드의 샌드박스
+             (네트워크) 준비가 밀려 여러 파드가 함께 느려진다. 위 상한은 이 경우를 담지 못한다.
+             평균은 끝난 파드로만 천천히 오르므로 바로 그 순간에 늦게 따라가 버퍼가 모자란다
+             (12/16 실험 2 최근 20건, 평균이면 정상 구간 대기 4.8%, 10.1% 로 상한을 넘었고, 같은
+             요청에서 p90 은 0.5%). p90 은 느린 파드 몇 개만 끝나도 오르므로 함께 느려지는 때를
+             먼저 덮는다. 대가는 조용할 때에도 붙는 여유(노는 파드 약 1 개)다. 더 만들수록 더
+             느려지는 되먹임은 N 이 묶는다(12/15 epsilon 0.01 에서 목표 42 개, N 에 92 번 막힘).
+             파드 보충이 늦는 때와 부하가 갑자기 바뀌는 순간은 이 상한 밖이다.
   겹침 몫    최근 요청에서 실제로 센다. 무작위 가정보다 몰려 오는 도착을 잡는다.
              epsilon 0.05 에서 20건이면 두 번째, 50건이면 세 번째로 큰 값이고, 10건이면 가장 큰 값이다.
 보는 건수 K 는 epsilon 과 따로 정한다. epsilon 은 상한만 정하고, K 는 부하 변화를 따라가는
@@ -57,8 +58,9 @@ logger = logging.getLogger(__name__)
 
 
 class BufferPolicy:
-    # 쿨다운에 쓰는 분위. 높은 쪽이 맞다 - "줄였다가 되돌려지지 않으려면 얼마나
-    # 기다려야 하나"의 답이고, 중앙값으로 맞추면 절반은 되돌려진다.
+    # 준비 시간 분위. 두 몫과 쿨다운에 같이 쓴다. 쿨다운은 "줄였다가 되돌려지지 않으려면
+    # 얼마나 기다려야 하나"의 답이라 높은 쪽이 맞고(중앙값이면 절반은 되돌려진다), 두 몫은
+    # 함께 느려지는 때를 먼저 덮으려고 같은 값을 쓴다.
     COOLDOWN_QUANTILE = 0.9
 
     def __init__(self, queues):
@@ -143,7 +145,7 @@ class BufferPolicy:
     def poisson_reserve(mean_arrivals: float, epsilon: float) -> int:
         """평균이 mean_arrivals 인 포아송 X 에서 P(X >= r) <= epsilon 인 가장 작은 r.
 
-        mean_arrivals 는 요청률 x 준비 시간 평균, 곧 만들어지는 중인 파드 수의 평균이다.
+        mean_arrivals 는 요청률 x 준비 시간(p90), 곧 만들어지는 중인 파드 수의 어림이다.
         사전 준비 파드 r 개가 모두 만들어지는 중이려면 X >= r 이어야 하므로 이 확률이 바로
         받지 못할 확률의 상한이다. 확률은 점화식으로 더해 큰 평균에서도 넘치지 않는다.
         """
@@ -178,9 +180,9 @@ class BufferPolicy:
         끊기면 요청률이 저절로 내려간다. 겹침 몫은 그 K 건 각각의 겹침 수를 센다. 도착이
         min_arrivals(10) 건 모이기 전에는 두 몫을 쓰지 않는다 - 두 건이 1초 간격으로 오면 초당
         1건으로 읽히는 것처럼, 적은 건수로 잰 값은 크게 흔들린다. K 건이 다 차기 전에는 있는
-        만큼 쓴다. 준비 시간은 두 몫 모두 평균이다(쿨다운만 p90).
+        만큼 쓴다. 준비 시간은 두 몫 모두 p90 이다(쿨다운과 같은 값).
         """
-        lead = self.ready_time_mean(compute_type)
+        lead = self.ready_time_quantile(compute_type)
         if lead is None:
             return None
         size = self.arrival_samples
@@ -227,7 +229,7 @@ class BufferPolicy:
         return self._churn.setdefault(
             compute_type,
             {
-                # 파드 생성 → Ready 에 걸린 시간들. 준비 시간(두 몫은 평균, 쿨다운은 p90)을 정한다.
+                # 파드 생성 → Ready 에 걸린 시간들. 준비 시간(두 몫과 쿨다운 모두 p90)을 정한다.
                 "creates": [],
                 # Ready 이벤트는 한 파드에 여러 번 오므로 센 것을 기억한다.
                 "created_seen": [],
@@ -280,8 +282,9 @@ class BufferPolicy:
         """최근 Ready 된 파드의 생성 → Ready 시간의 분위수(기본 p90). 표본이 모자라면 None.
 
         사전 준비 파드가 쓰이면 리컨실러는 파드 이벤트로 바로 깨어나 대신할 파드를 만든다.
-        그래서 준비 시간은 생성 → Ready 로 본다. 쿨다운에 쓴다 - 높은 분위라야 준비가
-        평소보다 늦어지는 때에도 줄였다가 되돌려지지 않는다.
+        그래서 준비 시간은 생성 → Ready 로 본다. 두 몫과 쿨다운에 쓴다 - 높은 분위라야
+        여러 파드가 함께 느려지는 때를 먼저 덮고, 준비가 평소보다 늦어지는 때에도 줄였다가
+        되돌려지지 않는다.
         """
         with self._churn_lock:
             local = list(self._churn_state(compute_type)["creates"])
@@ -289,18 +292,6 @@ class BufferPolicy:
         if len(creates) < self.cooldown_min_samples:
             return None
         return float(creates[min(len(creates) - 1, int(len(creates) * quantile))])
-
-    def ready_time_mean(self, compute_type: str) -> Optional[float]:
-        """최근 Ready 된 파드의 생성 → Ready 시간 평균. 두 몫의 준비 시간이다. 표본이 모자라면 None.
-
-        표본은 쿨다운과 같은 최근 표본이다. 준비가 느려지면 평균도 따라 올라간다.
-        """
-        with self._churn_lock:
-            local = list(self._churn_state(compute_type)["creates"])
-        creates = self._shared_or_local(compute_type, "create", local)
-        if len(creates) < self.cooldown_min_samples:
-            return None
-        return float(sum(creates)) / len(creates)
 
     def create_time_seconds(self, compute_type: str, quantile: float = COOLDOWN_QUANTILE) -> float:
         """ready_time_quantile 과 같고, 표본이 모자라면 0."""
@@ -368,7 +359,7 @@ class BufferPolicy:
     def note_create_time(self, compute_type: str, uid: str, created: datetime, ready: datetime) -> None:
         """파드가 Ready 가 된 순간, 생성 → Ready 시간을 표본에 넣는다.
 
-        준비 시간(두 몫은 평균, 쿨다운은 p90)이 되는 값이다. Ready 이벤트는 같은 파드에 여러 번 오므로 uid 로
+        준비 시간(두 몫과 쿨다운 모두 p90)이 되는 값이다. Ready 이벤트는 같은 파드에 여러 번 오므로 uid 로
         한 번만 센다. 시각이 없으면 조용히 넘어간다 - 추정기는 표본이 모자라면 스스로
         비켜선다.
         """
