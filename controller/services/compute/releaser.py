@@ -157,7 +157,7 @@ class ComputeReleaser:
                 # Best effort: the Pod is deleted right after and takes the mount
                 # namespace with it, so a silent agent must not block the release.
                 try:
-                    with ComputeAgent(compute_pod_ip) as agent:
+                    with ComputeAgent(compute_pod_ip, compute_pod) as agent:
                         agent.unmount()
                         compute_unmounted = True
                 except Exception as exc:

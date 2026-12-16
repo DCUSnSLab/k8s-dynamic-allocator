@@ -622,7 +622,7 @@ class ComputeAllocator:
             }
 
         try:
-            with ComputeAgent(compute_pod_ip) as agent:
+            with ComputeAgent(compute_pod_ip, compute_pod) as agent:
                 agent.mount(user_pod_ip, command, user_pod)
         except ComputeAgentError as exc:
             ticket_format.log_queue_event(
