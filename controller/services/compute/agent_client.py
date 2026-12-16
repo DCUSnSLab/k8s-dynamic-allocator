@@ -26,6 +26,11 @@ UNMOUNT_TIMEOUT = _env_float("COMPUTE_AGENT_UNMOUNT_TIMEOUT_SECONDS", DEFAULT_AG
 # instead of returned.
 SCRUB_HTTP_TIMEOUT = _env_float("COMPUTE_AGENT_SCRUB_HTTP_TIMEOUT_SECONDS", 20.0)
 
+# 요청을 받을 파드의 이름. 에이전트는 이름이 자기와 다르면 거절한다(compute_agent/agent.py). 지워진
+# 파드 앞으로 보낸 요청이 연결을 못 맺고 매달려 있다가 같은 IP 를 받은 새 파드에 닿아도 새 주인의 세션을
+# 건드리지 못하게 한다.
+TARGET_POD_HEADER = "X-Compute-Pod"
+
 
 class ComputeAgentError(Exception):
     """Raised when compute-agent HTTP communication fails."""
@@ -59,10 +64,12 @@ def _raise_if_ticket_mismatch(response, operation: str) -> None:
 class ComputeAgent:
     """Compute-agent HTTP client for /mount, /unmount, and /scrub."""
 
-    def __init__(self, pod_ip: str) -> None:
+    def __init__(self, pod_ip: str, pod_name: Optional[str] = None) -> None:
         self.pod_ip = pod_ip
+        self.pod_name = pod_name
         self.base_url = f"http://{pod_ip}:{AGENT_PORT}"
-        self.client = httpx.Client(timeout=DEFAULT_AGENT_TIMEOUT)
+        headers = {TARGET_POD_HEADER: pod_name} if pod_name else None
+        self.client = httpx.Client(timeout=DEFAULT_AGENT_TIMEOUT, headers=headers)
 
     def close(self) -> None:
         self.client.close()

@@ -260,7 +260,7 @@ class ComputeReleaser:
                 # Best effort: the Pod is deleted right after and takes the mount
                 # namespace with it, so a silent agent must not block the release.
                 try:
-                    with ComputeAgent(compute_pod_ip) as agent:
+                    with ComputeAgent(compute_pod_ip, compute_pod) as agent:
                         agent.unmount(ticket_id=ticket_id or None)
                         compute_unmounted = True
                 except AgentTicketMismatch as exc:
@@ -509,7 +509,7 @@ class ComputeReleaser:
         try:
             if not compute_pod_ip:
                 raise ComputeAgentError("Compute Pod has no IP")
-            with ComputeAgent(compute_pod_ip) as agent:
+            with ComputeAgent(compute_pod_ip, compute_pod) as agent:
                 scrub_result = agent.scrub(ticket_id=target_ticket)
         except AgentTicketMismatch as exc:
             # The agent already serves another ticket, so the labels read above

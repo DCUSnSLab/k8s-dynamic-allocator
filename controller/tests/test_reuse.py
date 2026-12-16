@@ -60,7 +60,7 @@ def reset_agent():
 
 
 class FakeAgent:
-    def __init__(self, pod_ip):
+    def __init__(self, pod_ip, pod_name=None):
         self.pod_ip = pod_ip
 
     def __enter__(self):
