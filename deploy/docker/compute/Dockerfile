@@ -14,6 +14,7 @@ RUN apt-get update && apt-get install -y \
     python3-pip \
     sshfs \
     fuse \
+    nfs-common \
     tini \
     curl \
     vim \
@@ -34,8 +35,8 @@ RUN pip3 install --no-cache-dir --upgrade pip && \
 COPY compute_agent/ .
 COPY kda_config.py .
 
-# 마운트 포인트 생성
-RUN mkdir -p /mnt/chroot /root/.ssh
+# 마운트 포인트 생성(/mnt/nfs 는 NFS 방식에서 사용자 PVC 폴더를 붙이는 자리)
+RUN mkdir -p /mnt/chroot /mnt/nfs /root/.ssh
 
 # Agent 포트 노출
 EXPOSE 8080

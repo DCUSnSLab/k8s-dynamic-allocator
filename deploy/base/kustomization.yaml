@@ -4,6 +4,7 @@ kind: Kustomization
 resources:
   - controller_role.yaml
   - redis.yaml
+  - nfs-server.yaml
   - controller.yaml
   - swlabssh.yaml
   - logging

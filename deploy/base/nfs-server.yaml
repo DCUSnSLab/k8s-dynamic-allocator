@@ -1,0 +1,174 @@
+# 사용자 PVC(StorageClass kda-nfs)를 담는 NFS 서버 하나.
+#
+# 사용자 파드는 csi-driver-nfs 가 붙여 주는 PVC 로, 연산 파드는 배정 때 직접 mount 해서
+# 같은 사용자 폴더(/exports/네임스페이스/PVC 이름)를 쓴다. 그래서 원격 작업의 파일 읽기
+# 쓰기가 사용자 파드를 거치지 않는다.
+#
+# 서버 데이터는 d4 로컬 NVMe(/data, openebs-hostpath-d4)에 둔다(12/14). Longhorn 3복제 볼륨에 두면
+# 서버가 받은 쓰기를 복제본 셋에 다시 보내 서버 노드의 1Gbps 선을 세 번 쓰고, 읽기도 메모리 캐시에
+# 없으면 서버 -> 복제본으로 네트워크를 한 번 더 탔다. 로컬 디스크라 서버는 d4 를 떠날 수 없고
+# 복제본이 없다. 저장소 종류가 reclaimPolicy Delete 라 이 PVC 를 지우면 사용자 데이터도 지워진다.
+# 옛 Longhorn 볼륨(kda-nfs-xfs, 그 전 kda-nfs-data)은 손으로 지운다.
+#
+# 노드 폴더(/data 는 noquota)에는 폴더별 한도를 걸 수 없어, 서버가 그 안의 큰 파일 하나를 loop
+# 장치로 붙여 XFS 로 만들고 폴더별 한도를 켜서 붙인다(NFS_DATA_IMAGE). 서버 안의 kda-nfs-quota 가
+# 사용자 폴더마다 그 PVC 의 요청 크기로 한도를 건다(그래서 PVC 를 읽는 권한이 필요하다). XFS 는
+# root(sudo) 쓰기도 한도에서 막는다.
+#
+# 서버는 실험 파드가 뜨는 노드 밖에 둔다. 모든 파드가 서버와 같은 거리여서 작은 파일 작업
+# 시간이 배치에 따라 갈리지 않고, 커널 nfsd 의 CPU 와 트래픽이 측정 노드에 섞이지 않는다.
+# 노드는 아래 PVC 의 저장소 종류가 d4 로 정한다(allowedTopologies). 운영 라벨은 건드리지 않는다.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: kda-nfs-d4
+  namespace: swlabpods
+  labels:
+    app: kda-nfs
+    k8s-dynamic-allocator/deploy-stage: nfs
+spec:
+  accessModes:
+  - ReadWriteOnce
+  # deploy/scripts/deploy.sh 의 nfs_storage_class 와 같아야 한다.
+  storageClassName: openebs-hostpath-d4
+  # hostpath 는 크기를 막지 않는다. 실제 크기는 아래 NFS_DATA_IMAGE_SIZE(sparse 파일)가 정한다.
+  resources:
+    requests:
+      storage: 2Ti
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kda-nfs
+  namespace: swlabpods
+  labels:
+    app: kda-nfs
+    k8s-dynamic-allocator/deploy-stage: bootstrap
+---
+# 폴더별 한도를 PVC 요청 크기로 걸기 위해 사용자 PVC 를 읽기만 한다.
+kind: Role
+apiVersion: rbac.authorization.k8s.io/v1
+metadata:
+  name: kda-nfs-pvc-reader
+  namespace: swlabpods
+  labels:
+    app: kda-nfs
+    k8s-dynamic-allocator/deploy-stage: bootstrap
+rules:
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get", "list"]
+---
+kind: RoleBinding
+apiVersion: rbac.authorization.k8s.io/v1
+metadata:
+  name: kda-nfs-pvc-reader
+  namespace: swlabpods
+  labels:
+    app: kda-nfs
+    k8s-dynamic-allocator/deploy-stage: bootstrap
+subjects:
+  - kind: ServiceAccount
+    name: kda-nfs
+    namespace: swlabpods
+roleRef:
+  kind: Role
+  name: kda-nfs-pvc-reader
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kda-nfs
+  namespace: swlabpods
+  labels:
+    app: kda-nfs
+    k8s-dynamic-allocator/deploy-stage: nfs
+spec:
+  replicas: 1
+  # RWO 볼륨을 두 파드가 같이 잡지 않게 옛 파드를 먼저 내린다.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: kda-nfs
+  template:
+    metadata:
+      labels:
+        app: kda-nfs
+    spec:
+      serviceAccountName: kda-nfs
+      terminationGracePeriodSeconds: 30
+      containers:
+      - name: nfs-server
+        image: harbor.cu.ac.kr/k8s_dynamic_allocator/nfs_server:latest
+        imagePullPolicy: IfNotPresent
+        env:
+        # 시작값. 시험 run 에서 /proc/net/rpc/nfsd 의 th 줄(스레드가 모두 바빴던 횟수)을 보고 정한다.
+        - name: NFSD_THREADS
+          value: "32"
+        # 로컬 디스크 폴더(아래 volumeMounts 의 data) 안의 큰 파일. 없으면 이 크기의 sparse 파일로 만들고,
+        # 크기를 키우면 다음 시작 때 파일과 XFS 를 늘린다(줄이지는 않는다). 사용자 200명 x 약 6.3GB 에 여유.
+        - name: NFS_DATA_IMAGE
+          value: /srv/kda-nfs-local/kda-nfs.img
+        - name: NFS_DATA_IMAGE_SIZE
+          value: 2T
+        ports:
+        - containerPort: 2049
+          name: nfs
+          protocol: TCP
+        readinessProbe:
+          tcpSocket:
+            port: nfs
+          initialDelaySeconds: 2
+          periodSeconds: 5
+        livenessProbe:
+          tcpSocket:
+            port: nfs
+          initialDelaySeconds: 10
+          periodSeconds: 10
+          failureThreshold: 6
+        # 커널 nfsd 를 띄우고 nfsd 파일 시스템과 데이터 디스크를 붙이려면 privileged 가 필요하다.
+        securityContext:
+          privileged: true
+        # nfsd 는 커널 스레드라 CPU 와 페이지 캐시가 이 파드 한도에 잡히지 않는다.
+        # 아래 값은 시작 스크립트, mountd, kda-nfs-quota 몫이다.
+        resources:
+          requests:
+            cpu: 250m
+            memory: 256Mi
+          limits:
+            memory: 1Gi
+        # 데이터 파일은 시작 스크립트가 loop 로 붙여 /srv/kda-nfs 에 붙이고 exports, nfs-state 를
+        # /exports, /var/lib/nfs 로 다시 붙인다.
+        volumeMounts:
+        - name: data
+          mountPath: /srv/kda-nfs-local
+        - name: host-modules
+          mountPath: /lib/modules
+          readOnly: true
+      volumes:
+      - name: data
+        persistentVolumeClaim:
+          claimName: kda-nfs-d4
+      - name: host-modules
+        hostPath:
+          path: /lib/modules
+          type: Directory
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kda-nfs
+  namespace: swlabpods
+  labels:
+    app: kda-nfs
+    k8s-dynamic-allocator/deploy-stage: nfs
+spec:
+  selector:
+    app: kda-nfs
+  ports:
+  - name: nfs
+    port: 2049
+    targetPort: nfs
+    protocol: TCP

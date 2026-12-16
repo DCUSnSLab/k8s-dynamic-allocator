@@ -21,9 +21,16 @@ import time
 from datetime import datetime
 from typing import Dict, List, Optional
 
-from workspace_connector import WorkspaceConnector
+from workspace_connector import WorkspaceConnector, session_umount_budget_seconds
 
 logger = logging.getLogger(__name__)
+
+# Last bytes of a session: the command's exit status, so the client can tell a
+# finished command from a connection that dropped. Both look like a closed
+# socket otherwise. NUL never appears in terminal output from these workloads,
+# which keeps the marker from colliding with the stream it rides on.
+EXIT_TRAILER_PREFIX = b"\x00KDA_EXIT:"
+
 
 TCP_KEEPIDLE = int(os.getenv("TCP_KEEPIDLE", "10"))
 TCP_KEEPINTVL = int(os.getenv("TCP_KEEPINTVL", "5"))
@@ -71,6 +78,8 @@ class SessionHandler:
         self._user_pod_ip = ""
         self._user_pod = ""
         self._mount_context_lock = threading.Lock()
+        # NFS 방식: 세션마다 붙잡은 mount namespace(세션 번호 -> 파일 번호, 떼기 끝 신호). 세션이 끝나면 직접 떼고 지운다.
+        self._held_namespaces: Dict[int, Dict] = {}
 
     async def start(self) -> None:
         """TCP 서버 시작"""
@@ -257,6 +266,9 @@ class SessionHandler:
         ready_at = None
         mount_context = self._mount_context_snapshot()
         mount_user_pod_ip = mount_context.get("user_pod_ip") or client_ip
+        # nfs 방식은 사용자 파드 이름으로 PVC 경로를 정한다. 비어 있으면 대신할 값이 없으므로
+        # 마운트 단계에서 오류로 끝난다(sshfs 의 client_ip 대체와 다르다).
+        mount_user_pod = mount_context.get("user_pod") or ""
 
         logger.info("[ConnectionOpened] client_ip=%s", client_ip)
 
@@ -355,7 +367,7 @@ class SessionHandler:
 
                 # 3. Mount Namespace & Chroot 환경 구성
                 # unshare -> mount -> chroot -> chdir 수행
-                WorkspaceConnector.setup_chroot_namespace(mount_user_pod_ip, cwd=cwd)
+                WorkspaceConnector.setup_chroot_namespace(mount_user_pod_ip, cwd=cwd, user_pod=mount_user_pod)
 
             mount_setup_started = time.perf_counter()
             process = subprocess.Popen(
@@ -371,6 +383,15 @@ class SessionHandler:
             mount_setup_ms = int((ready_at - mount_setup_started) * 1000)
             connect_to_ready_ms = int((ready_at - connection_started) * 1000)
             os.close(slave_fd)
+
+            # 세션이 끝나도 마운트가 커널 뒤 정리로 넘어가지 않게 namespace 를 붙잡는다(NFS 방식만).
+            try:
+                ns_fd = WorkspaceConnector.hold_session_namespace(process.pid)
+            except Exception as exc:
+                ns_fd = None
+                logger.warning("[Warning] operation=hold_mount_namespace reason=%r", str(exc))
+            if ns_fd is not None:
+                self._held_namespaces[session_id] = {"fd": ns_fd, "done": asyncio.Event()}
 
             # 세션 추적 등록
             self._active_sessions[session_id] = {
@@ -413,6 +434,7 @@ class SessionHandler:
             if not self._active_sessions:
                 self._mark_idle_since_now()
 
+            await self._send_exit_trailer(writer, process)
             writer.close()
             await writer.wait_closed()
             session_ready_at = session_info.get("ready_at") if session_info else None
@@ -420,8 +442,56 @@ class SessionHandler:
             session_ms = int((time.perf_counter() - session_started_at) * 1000)
             logger.info("[ConnectionClosed] session_ms=%s", max(0, session_ms))
 
+            # 결과를 보낸 뒤(사용자가 보는 시간에 안 들어감), 반납 전에 이 세션의 NFS 를 뗀다.
+            await self._release_session_namespace(session_id)
+
             # 활성 세션이 없으면 Controller에 자원 해제 요청
             await self._notify_release_if_idle()
+
+    async def _release_session_namespace(self, session_id: int) -> None:
+        held = self._held_namespaces.get(session_id)
+        if not held:
+            return
+        started = time.perf_counter()
+        try:
+            loop = asyncio.get_running_loop()
+            result = await loop.run_in_executor(None, WorkspaceConnector.release_session_namespace, held["fd"])
+            unmount_ms = int((time.perf_counter() - started) * 1000)
+            if result["status"] == "ok":
+                logger.info(
+                    "[SessionUnmounted] status=ok unmount_ms=%s killed=%s", unmount_ms, result["killed"]
+                )
+            else:
+                logger.warning(
+                    "[Warning] operation=session_unmount status=%s unmount_ms=%s killed=%s",
+                    result["status"],
+                    unmount_ms,
+                    result["killed"],
+                )
+        except Exception as exc:
+            logger.warning("[Warning] operation=session_unmount reason=%r", str(exc))
+        finally:
+            self._held_namespaces.pop(session_id, None)
+            held["done"].set()
+
+    async def wait_session_unmounts(self) -> None:
+        """붙잡은 세션 namespace 가 모두 떼어질 때까지 기다린다(반납 경로에서 파드를 지우기 전).
+
+        세션 처리 끝부분이 떼기를 하므로, 아직 그 차례가 오지 않은 세션까지 포함해 기다린다.
+        모든 단계가 시간을 다 쓰는 경우보다 조금 길게 기다리고, 넘기면 경고를 남기고 넘어간다.
+        """
+        pending = [held["done"] for held in list(self._held_namespaces.values())]
+        if not pending:
+            return
+        budget = session_umount_budget_seconds() + 3.0
+        try:
+            await asyncio.wait_for(asyncio.gather(*(event.wait() for event in pending)), budget)
+        except asyncio.TimeoutError:
+            logger.warning(
+                "[Warning] operation=wait_session_unmount pending=%s budget_s=%.1f",
+                len(self._held_namespaces),
+                budget,
+            )
 
     async def _notify_release_if_idle(self):
         """Tell the controller the pod is free, once the last session is gone.
@@ -531,6 +601,27 @@ class SessionHandler:
                         self._release_notify_sent = True
                     if self._release_notify_task is asyncio.current_task():
                         self._release_notify_task = None
+
+    async def _send_exit_trailer(self, writer, process) -> None:
+        """Tell the client how the command ended, before the socket closes.
+
+        Without this the client cannot distinguish a command that finished
+        from a Compute Pod that died mid-command: both arrive as EOF. It used
+        to assume success, so a killed Pod was recorded as a successful run,
+        and a command that exited non-zero was recorded the same way.
+        """
+        code = process.returncode if process is not None else None
+        if code is None:
+            # Reaped without a status, or no process at all. Report it as a
+            # failure rather than inventing a zero.
+            code = 1
+        try:
+            writer.write(EXIT_TRAILER_PREFIX + str(int(code)).encode("ascii") + b"\n")
+            await writer.drain()
+        except (ConnectionResetError, BrokenPipeError, OSError) as exc:
+            # The client is already gone; it will see the missing trailer and
+            # treat the session as cut, which is the right answer here.
+            logger.warning("[Warning] operation=exit_trailer reason=%r", str(exc))
 
     async def _handle_io(
         self,

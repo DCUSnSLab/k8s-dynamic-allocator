@@ -1,7 +1,6 @@
 import logging
 import threading
 import time
-from datetime import datetime, timezone
 from typing import Callable, Dict, List, Optional
 
 from config import settings
@@ -9,19 +8,80 @@ from config import settings
 from .. import ticket_format
 from ..queue import QueueUnavailableError
 
+try:
+    from .. import timing
+except ImportError:  # 단위 테스트는 이 파일 하나만 따로 읽어 패키지가 없다
+    from contextlib import nullcontext as _timing_nullcontext
+
+    class timing:  # noqa: N801 - 모듈 대역. 계측이 꺼진 것과 같게 동작한다.
+        ENABLED = False
+
+        @staticmethod
+        def timed(kind):
+            return lambda fn: fn
+
+        @staticmethod
+        def emit(*args, **kwargs):
+            pass
+
+        @staticmethod
+        def phase(*args, **kwargs):
+            pass
+
+        @staticmethod
+        def note(*args, **kwargs):
+            pass
+
+        @staticmethod
+        def current_purpose():
+            return "other"
+
+        @staticmethod
+        def current_trigger():
+            return "direct"
+
+        @staticmethod
+        def lock_acquired(*args, **kwargs):
+            pass
+
+        @staticmethod
+        def lock_missed(*args, **kwargs):
+            pass
+
+        @staticmethod
+        def lock_released(*args, **kwargs):
+            pass
+
+        @staticmethod
+        def set_leader_probe(*args, **kwargs):
+            pass
+
+        @staticmethod
+        def start(*args, **kwargs):
+            pass
+
+        @staticmethod
+        def scope(*args, **kwargs):
+            return _timing_nullcontext()
+
+        @staticmethod
+        def phase_timer():
+            return _timing_nullcontext()
+
+
 logger = logging.getLogger(__name__)
 
 
 class ComputeQueueProcessor:
     def __init__(
         self,
-        pool,
+        provider,
         queues,
         tickets,
         allocator,
         release_pod_best_effort: Callable[[str, str], bool],
     ):
-        self.pool = pool
+        self.provider = provider
         self.queues = queues
         self.tickets = tickets
         self.allocator = allocator
@@ -94,12 +154,7 @@ class ComputeQueueProcessor:
             )
             return
 
-        self._remember_compute_available(
-            compute_type_value=compute_type_value,
-            compute_pod=compute_pod,
-            compute_available_at=compute_available_at,
-            source=source,
-        )
+        del compute_pod, compute_available_at, source
         self.kick_wait_queue_worker(compute_type_value)
 
     def refresh_compute_types(self, force: bool = False) -> None:
@@ -115,11 +170,11 @@ class ComputeQueueProcessor:
             self._last_compute_refresh = now
             compute_types = set()
             try:
-                self.pool.initialize_pool(log_existing=False)
+                self.provider.initialize_buffer(log_existing=False)
             except Exception as exc:
                 logger.debug("[ComputeRefreshSkipped] reason=%r", str(exc))
             compute_types.update(self.queues.known_compute_types())
-            for item in self.pool.list_pool_status():
+            for item in self.provider.list_buffer_status():
                 if item.get("compute_type"):
                     compute_types.add(self.queues.normalize_compute_type(item.get("compute_type")))
 
@@ -151,10 +206,10 @@ class ComputeQueueProcessor:
             compute_pod = current.get("compute_pod") or compute_pod
             if (
                 not compute_pod
-                and hasattr(self.pool, "find_reserved_pod")
+                and hasattr(self.provider, "find_reserved_pod")
             ):
                 try:
-                    compute_pod = self.pool.find_reserved_pod(
+                    compute_pod = self.provider.find_reserved_pod(
                         ticket_id=ticket_id,
                         claim_token=claim_token or "",
                         compute_type=compute_type,
@@ -233,7 +288,12 @@ class ComputeQueueProcessor:
             lock_retry_count = 0
             try:
                 while True:
-                    result = self.process_wait_queues(compute_type=next_compute_type)
+                    # 이 경로가 kick(즉시) 인지 재시도인지 남긴다. Ready 후 할당
+                    # 대기의 원인을 경로별로 나누는 데 쓴다.
+                    with timing.scope(
+                        trigger="retry" if lock_retry_count else "kick"
+                    ):
+                        result = self.process_wait_queues(compute_type=next_compute_type)
                     if (
                         next_compute_type
                         and self._process_result_had_lock_miss(result)
@@ -271,42 +331,6 @@ class ComputeQueueProcessor:
             name="queue-kick",
             daemon=True,
         ).start()
-
-    def _remember_compute_available(
-        self,
-        *,
-        compute_type_value: str,
-        compute_pod: str,
-        compute_available_at: str,
-        source: str,
-    ) -> None:
-        compute_pod_value = (compute_pod or "").strip()
-        if not compute_pod_value:
-            return
-
-        observed_at = compute_available_at or datetime.now(timezone.utc).isoformat()
-        try:
-            recorded = self.queues.record_compute_available(
-                compute_pod_value,
-                observed_at,
-            )
-        except QueueUnavailableError as exc:
-            logger.debug(
-                "[ComputeAvailableSkipped] compute_type=%s compute_pod=%s reason=%r",
-                compute_type_value,
-                compute_pod_value,
-                str(exc),
-            )
-            return
-
-        if recorded:
-            logger.debug(
-                "[ComputeAvailable] compute_type=%s compute_pod=%s compute_available_ts_ms=%s source=%s",
-                compute_type_value,
-                compute_pod_value,
-                ticket_format.datetime_to_epoch_ms(observed_at),
-                source or "watch",
-            )
 
     def _compute_types_with_stale_allocations(self) -> List[str]:
         compute_types = []

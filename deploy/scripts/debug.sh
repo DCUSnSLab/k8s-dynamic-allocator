@@ -9,8 +9,6 @@ kubectl get pods,deployments,daemonsets,services,persistentvolumeclaims \
 echo '[Diagnostics] Deployments'
 kubectl describe deployment/controller \
     -n "${DEPLOY_NAMESPACE}"
-kubectl describe deployment/compute-general \
-    -n "${DEPLOY_NAMESPACE}"
 kubectl describe deployment/controller-queue-redis \
     -n "${DEPLOY_NAMESPACE}"
 kubectl describe deployment/swlabssh \
@@ -28,7 +26,7 @@ kubectl logs -n "${DEPLOY_NAMESPACE}" \
 
 echo '[Diagnostics] Compute logs'
 kubectl logs -n "${DEPLOY_NAMESPACE}" \
-    -l app=warm-pod-pool --all-containers=true --prefix=true --tail=150
+    -l app=compute-pod --all-containers=true --prefix=true --tail=150
 
 echo '[Diagnostics] Redis logs'
 kubectl logs -n "${DEPLOY_NAMESPACE}" \

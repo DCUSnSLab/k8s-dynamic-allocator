@@ -1,15 +1,22 @@
 """
 Mount Manager (Chroot Version)
 
-- SSHFS 원격 마운트 및 Mount Namespace 프로세스 격리 모듈
+- 사용자 작업 공간 원격 마운트(NFS 또는 SSHFS) 및 Mount Namespace 프로세스 격리 모듈
 - Target User Pod 파일시스템 바인딩 및 세션 종료 시의 자동 Cleanup 환경 제어
+
+방식은 환경 변수 KDA_WORKSPACE_MOUNT 로 고른다.
+- nfs: 사용자 PVC 가 있는 NFS 서버에서 그 사용자 폴더를 직접 mount 한다. 사용자 파드를
+  거치지 않으므로 원격 작업의 파일 읽기 쓰기가 사용자 파드 CPU 를 쓰지 않는다.
+- sshfs(기본): 사용자 파드의 sshd 로 루트 전체를 mount 한다(이전 방식).
 """
 
 import logging
 import os
+import signal
 import subprocess
 import sys
 import shutil
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -28,6 +35,75 @@ DEFAULT_USER = "dcuuser"
 DEFAULT_HOME = f"/home/{DEFAULT_USER}"
 
 BIND_MOUNT_TARGETS = ["proc", "sys", "dev", "usr/lib/sudo"]
+
+WORKSPACE_MOUNT_NFS = "nfs"
+WORKSPACE_MOUNT_SSHFS = "sshfs"
+
+# 사용자 파드가 PVC 하위 폴더를 붙이는 자리와 같게 맞춘다(dcusshk8s/kubessh/pod.py).
+# 사용자 파드 이미지는 ubuntu:20.04 의 merged-usr(/lib -> usr/lib)라서 PVC 의 lib 은
+# 실제로 /usr/lib 위에 붙는다. 그래서 usr 를 먼저 붙이고 lib 을 usr/lib 에 덮는다.
+NFS_BIND_DIRS = [("usr", "usr"), ("lib", "usr/lib"), ("etc", "etc"), ("var", "var"), ("home", "home")]
+ROOT_SYMLINKS = {
+    "bin": "usr/bin",
+    "sbin": "usr/sbin",
+    "lib": "usr/lib",
+    "lib32": "usr/lib32",
+    "lib64": "usr/lib64",
+    "libx32": "usr/libx32",
+}
+ROOT_EMPTY_DIRS = {"root": 0o700, "run": 0o755, "mnt": 0o755, "opt": 0o755, "srv": 0o755, "media": 0o755, "boot": 0o755}
+
+NFS_MOUNT_PATH = "/mnt/nfs"
+# 사용자 파드의 /tmp 는 PVC 밖(컨테이너 안)이라 NFS 로는 공유되지 않는다. 연산 파드
+# 디스크에 폴더 하나를 두고 이 파드의 세션들이 같이 쓴다. 메모리(tmpfs)에 두면 연산
+# 파드 메모리 한도에 잡히므로 디스크로 둔다. 파드를 지우는 방식에서는 파드와 같이 사라진다.
+SESSION_TMP_PATH = "/var/lib/kda-session-tmp"
+CHROOT_TMPFS_OPTIONS = b"size=64m,mode=755"
+DEFAULT_NFS_MOUNT_OPTIONS = "vers=4.1,hard,proto=tcp"
+
+# 세션 끝 NFS 떼기. 세션 프로세스가 끝나면 커널이 그 mount namespace 를 뒤에서 정리하는데, 정리가 끝나기 전에
+# 연산 파드가 지워져 파드 네트워크가 없어지면 NFS 정리 요청(hard 마운트)이 영원히 재시도하며 노드 전체 sync 를
+# 막는다(12/09 n1, 재부팅으로만 풀림). 그래서 세션 시작 때 namespace 를 붙잡아 두고, 세션이 끝나면 반납 전에
+# 파드 네트워크가 살아 있는 동안 직접 뗀다. 단계마다 이 시간(초)을 넘기면 다음 단계(강제, 지연)로 넘어간다.
+DEFAULT_SESSION_UMOUNT_TIMEOUT_SECONDS = 2.0
+# 단계: 남은 프로세스 끝내기, 보통 떼기, 강제 떼기(진행 중 요청 중단), 지연 떼기(연결만 끊음)
+SESSION_UMOUNT_STEPS = 4
+
+
+def session_umount_timeout_seconds() -> float:
+    value = os.getenv("KDA_SESSION_UMOUNT_TIMEOUT_SECONDS")
+    return float(value) if value else DEFAULT_SESSION_UMOUNT_TIMEOUT_SECONDS
+
+
+def session_umount_budget_seconds() -> float:
+    """세션 하나를 떼는 데 걸릴 수 있는 최대 시간(모든 단계가 시간을 다 쓴 경우)."""
+    return session_umount_timeout_seconds() * SESSION_UMOUNT_STEPS + 1.0
+
+
+def workspace_mount_mode() -> str:
+    mode = (os.getenv("KDA_WORKSPACE_MOUNT") or WORKSPACE_MOUNT_SSHFS).strip().lower()
+    if mode not in (WORKSPACE_MOUNT_NFS, WORKSPACE_MOUNT_SSHFS):
+        raise ValueError(f"KDA_WORKSPACE_MOUNT must be nfs or sshfs: {mode}")
+    return mode
+
+
+def user_pvc_export_path(user_pod: str, namespace: str) -> str:
+    """사용자 PVC 의 NFS 서버 안 경로.
+
+    StorageClass kda-nfs 의 subDir 규칙 ${pvc.metadata.namespace}/${pvc.metadata.name} 과
+    pod.py 의 PVC 이름 규칙({파드 이름}-pvc)으로 정해진다. PV 를 읽지 않으므로 연산 파드에
+    클러스터 권한이 필요 없다.
+    """
+    user_pod = (user_pod or "").strip()
+    namespace = (namespace or "").strip()
+    if not user_pod or user_pod == "unknown":
+        raise ValueError("NFS mount needs the user pod name")
+    if not namespace:
+        raise ValueError("NFS mount needs the user pod namespace (KDA_NFS_NAMESPACE)")
+    for part in (user_pod, namespace):
+        if "/" in part or part in (".", ".."):
+            raise ValueError(f"invalid path component: {part}")
+    return f"/{namespace}/{user_pod}-pvc"
 
 
 class WorkspaceConnector:
@@ -89,10 +165,109 @@ class WorkspaceConnector:
     def detach_user_pod(self) -> None:
         """배정 기록을 지운다.
 
-        마운트는 세션마다 만든 mount namespace 안에 있어 프로세스가 끝나면
-        커널이 정리하므로, 따로 해제할 대상이 없다.
+        마운트는 세션마다 만든 mount namespace 안에 있다. NFS 방식은 세션이 끝날 때
+        세션 처리기가 release_session_namespace 로 직접 떼고, SSHFS 방식은 프로세스가
+        끝나면 커널이 정리한다. 그래서 여기서 해제할 대상은 없다.
         """
         self.user_pod_ip = None
+
+    @staticmethod
+    def hold_session_namespace(pid: int) -> Optional[int]:
+        """세션 프로세스의 mount namespace 를 붙잡는다(NFS 방식만). 붙잡은 파일 번호를 돌려준다.
+
+        이 파일이 열려 있는 동안은 세션 프로세스가 끝나도 namespace 와 그 안의 마운트가
+        남는다. 그래서 커널이 뒤에서 정리하지 않고, release_session_namespace 가 뗀다.
+        """
+        if workspace_mount_mode() != WORKSPACE_MOUNT_NFS:
+            return None
+        return os.open(f"/proc/{pid}/ns/mnt", os.O_RDONLY)
+
+    @staticmethod
+    def release_session_namespace(ns_fd: int) -> dict:
+        """붙잡은 세션 namespace 의 마운트를 모두 떼고 파일을 닫는다(막히는 호출, 스레드에서 부른다).
+
+        1. 그 namespace 에 남은 프로세스(세션 뒤에 남은 백그라운드 등)를 끝낸다. 남아 있으면 뗄 수 없다.
+        2. 보통 떼기: chroot 아래 전부(NFS bind, proc, tmp 등)와 NFS 마운트. 위임이 꺼져 있고 열린 파일이
+           없으면 서버와 몇 번 주고받고 끝난다.
+        3. 시간 안에 안 끝나거나 NFS 가 남으면 강제 떼기(umount -f, 진행 중인 NFS 요청을 실패로 끝낸다).
+        4. 그래도 남으면 지연 떼기(umount -l). 연결만 끊고 정리는 커널이 뒤에서 하므로 위험이 남는다(경고 로그).
+        """
+        timeout = session_umount_timeout_seconds()
+        result = {"status": "ok", "killed": 0}
+        try:
+            result["killed"] = WorkspaceConnector._kill_namespace_processes(ns_fd, timeout)
+            chroot = WorkspaceConnector.CHROOT_PATH
+            no_nfs_left = '! grep -q " nfs4 " /proc/self/mounts'
+            steps = [
+                ("ok", f"umount -R {chroot} 2>/dev/null; umount -a -t nfs4; {no_nfs_left}"),
+                ("forced", f"umount -a -f -t nfs4; umount -R {chroot} 2>/dev/null; {no_nfs_left}"),
+                ("lazy", f"umount -R -l {chroot} 2>/dev/null; umount -a -l -t nfs4; {no_nfs_left}"),
+            ]
+            for status, script in steps:
+                if WorkspaceConnector._run_in_namespace(ns_fd, script, timeout):
+                    result["status"] = status
+                    break
+            else:
+                result["status"] = "failed"
+        finally:
+            os.close(ns_fd)
+        return result
+
+    @staticmethod
+    def _kill_namespace_processes(ns_fd: int, timeout: float) -> int:
+        """붙잡은 namespace 안에 남은 프로세스를 SIGKILL 로 끝내고, 시간 안에서 사라질 때까지 기다린다."""
+        target = os.fstat(ns_fd)
+
+        def members() -> list:
+            pids = []
+            for name in os.listdir("/proc"):
+                if not name.isdigit():
+                    continue
+                try:
+                    st = os.stat(f"/proc/{name}/ns/mnt")
+                except OSError:
+                    continue
+                if (st.st_dev, st.st_ino) == (target.st_dev, target.st_ino):
+                    pids.append(int(name))
+            return pids
+
+        pids = members()
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        deadline = time.monotonic() + timeout
+        while pids and members() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return len(pids)
+
+    @staticmethod
+    def _run_in_namespace(ns_fd: int, script: str, timeout: float) -> bool:
+        """붙잡은 namespace 안에서 sh 스크립트를 돌린다. 시간 안에 종료 코드 0 이면 True.
+
+        시간을 넘기면 프로세스 묶음째 SIGKILL 한다(NFS 대기는 SIGKILL 로 풀린다). 그래도 안 끝나면
+        기다리지 않고 넘어간다.
+        """
+        proc = subprocess.Popen(
+            ["nsenter", f"--mount=/proc/self/fd/{ns_fd}", "sh", "-c", script],
+            pass_fds=(ns_fd,),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        try:
+            return proc.wait(timeout=timeout) == 0
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+            return False
 
     @staticmethod
     def _create_mount_namespace(libc: Any) -> None:
@@ -116,6 +291,61 @@ class WorkspaceConnector:
         )
         if sshfs_result.returncode != 0:
             raise OSError(f"Failed to mount SSHFS from {user_pod_ip}: {sshfs_result.stderr.decode(errors='replace')}")
+
+    @staticmethod
+    def _mount_nfs(user_pod: str) -> None:
+        """사용자 PVC 폴더를 NFS 서버에서 NFS_MOUNT_PATH 에 붙인다(이 세션의 mount namespace 안)."""
+        server = (os.getenv("KDA_NFS_SERVER") or "").strip()
+        if not server:
+            raise OSError("KDA_NFS_SERVER is not set")
+        export_path = user_pvc_export_path(user_pod, os.getenv("KDA_NFS_NAMESPACE") or "")
+        options = (os.getenv("KDA_NFS_MOUNT_OPTIONS") or DEFAULT_NFS_MOUNT_OPTIONS).strip()
+
+        os.makedirs(NFS_MOUNT_PATH, exist_ok=True)
+        nfs_result = subprocess.run(
+            ["mount", "-t", "nfs4", "-o", options, f"{server}:{export_path}", NFS_MOUNT_PATH],
+            capture_output=True,
+        )
+        if nfs_result.returncode != 0:
+            raise OSError(
+                f"Failed to mount NFS {server}:{export_path}: {nfs_result.stderr.decode(errors='replace')}"
+            )
+
+    @staticmethod
+    def _assemble_nfs_root(libc: Any) -> None:
+        """사용자 파드와 같은 루트 모양을 CHROOT_PATH 에 만든다.
+
+        루트 골격은 작은 tmpfs 로 두고, 사용자 PVC 의 폴더만 NFS 에서 bind 한다.
+        나머지(proc, sys, dev, sudo, hosts, apt)는 이전 방식과 같은 단계가 이어서 붙인다.
+        """
+        root = WorkspaceConnector.CHROOT_PATH
+        os.makedirs(root, exist_ok=True)
+        if libc.mount(b"tmpfs", root.encode("utf-8"), b"tmpfs", 0, CHROOT_TMPFS_OPTIONS) != 0:
+            raise OSError("Failed to mount tmpfs for the chroot skeleton")
+
+        for source, target in NFS_BIND_DIRS:
+            src = os.path.join(NFS_MOUNT_PATH, source)
+            dst = os.path.join(root, target)
+            if not os.path.isdir(src):
+                raise OSError(f"user PVC folder missing on NFS: {source}")
+            os.makedirs(dst, exist_ok=True)
+            if libc.mount(src.encode("utf-8"), dst.encode("utf-8"), b"none", MS_BIND, None) != 0:
+                raise OSError(f"Failed to bind NFS folder {source} -> {target}")
+
+        for name, link_target in ROOT_SYMLINKS.items():
+            os.symlink(link_target, os.path.join(root, name))
+
+        for name, mode in ROOT_EMPTY_DIRS.items():
+            path = os.path.join(root, name)
+            os.makedirs(path, exist_ok=True)
+            os.chmod(path, mode)
+
+        os.makedirs(SESSION_TMP_PATH, exist_ok=True)
+        os.chmod(SESSION_TMP_PATH, 0o1777)
+        chroot_tmp = os.path.join(root, "tmp")
+        os.makedirs(chroot_tmp, exist_ok=True)
+        if libc.mount(SESSION_TMP_PATH.encode("utf-8"), chroot_tmp.encode("utf-8"), b"none", MS_BIND, None) != 0:
+            raise OSError("Failed to bind the session /tmp")
 
     @staticmethod
     def _setup_secure_sudo(libc: Any) -> None:
@@ -221,19 +451,25 @@ class WorkspaceConnector:
         os.environ["USER"] = DEFAULT_USER
 
     @staticmethod
-    def setup_chroot_namespace(user_pod_ip: str, cwd: str = DEFAULT_HOME) -> None:
+    def setup_chroot_namespace(user_pod_ip: str, cwd: str = DEFAULT_HOME, user_pod: str = "") -> None:
         """
-        Mount Namespace 생성 기반 User Pod 대상 SSHFS 격리 마운트 (Chroot)
+        Mount Namespace 생성 기반 User Pod 대상 격리 마운트 (Chroot)
 
         - 호출 시점: Subprocess 생성 시 preexec_fn
         - 영향 범위: 호스트(부모)가 아닌 분기된 자식 세션 프로세스의 네임스페이스 한정
+        - nfs 방식은 user_pod(사용자 파드 이름)로 PVC 경로를 정하고, sshfs 방식은 user_pod_ip 로 붙는다.
         """
         try:
             import ctypes
             libc = ctypes.CDLL(None)
 
+            mode = workspace_mount_mode()
             WorkspaceConnector._create_mount_namespace(libc)
-            WorkspaceConnector._mount_sshfs(user_pod_ip)
+            if mode == WORKSPACE_MOUNT_NFS:
+                WorkspaceConnector._mount_nfs(user_pod)
+                WorkspaceConnector._assemble_nfs_root(libc)
+            else:
+                WorkspaceConnector._mount_sshfs(user_pod_ip)
             WorkspaceConnector._bind_mount_filesystems(libc)
             WorkspaceConnector._setup_secure_sudo(libc)
             WorkspaceConnector._fix_hostname(libc)

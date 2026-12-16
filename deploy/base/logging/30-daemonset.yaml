@@ -23,6 +23,20 @@ spec:
             - matchExpressions:
               - key: node-role.kubernetes.io/control-plane
                 operator: DoesNotExist
+              # 실험 워크로드를 올리는 노드에만 둔다. n4 는 kubelet 의 maxPods 가
+              # 기본값 110 인데 다른 노드는 250 이고, 고정 배치된 다른 네임스페이스의
+              # 파드가 이미 80 개 올라가 있어 우리 쪽은 n4 를 비워 둔다.
+              #
+              # 라벨로 거르는 또 다른 이유는 노드 추가다. 아래 tolerations 가 모든
+              # taint 를 무시하므로 DaemonSet 은 막 붙은 NotReady 노드에도 파드를
+              # 넣고, 그 노드의 CNI 와 Longhorn 이 올라오기 전까지 이 파드는
+              # logs-pvc 를 붙이지 못해 ContainerCreating 에 머물며 실패 이벤트만
+              # 쌓는다. 운영 서비스가 쓰는 라벨은 건드리지 않고 우리 라벨을 더하는
+              # 방식이라, 새 노드를 실험에 넣을 때 라벨만 붙이면 된다.
+              - key: k8s-dynamic-allocator/workload
+                operator: In
+                values:
+                - "true"
       tolerations:
       - operator: Exists
         effect: NoSchedule
